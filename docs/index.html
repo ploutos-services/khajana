@@ -57,7 +57,7 @@ footer p{margin:0 0 6px}
 <h1>Save this. Get that. Every change is kept.</h1>
 <p>Good ideas about keeping data are well known, and every application builds them again. Khajana builds them once. A library such as SQLAlchemy hides the SQL; khajana wraps it,
 and makes the storage decisions too. The application says what is true, over HTTP, and is left with its own business.</p>
-<p>The name (ख़ज़ाना) is Hindi for a treasury. It is open source, and it is an alpha: version 0.2.1.</p>
+<p>The name (ख़ज़ाना) is Hindi for a treasury. It is open source, and it is an alpha: version 0.3.0.</p>
 <a class="go" href="#try">Try it in a minute</a><a href="https://github.com/ploutos-services/khajana">Read the code</a>
 </div>
 <div class="box">
@@ -86,6 +86,7 @@ and makes the storage decisions too. The application says what is true, over HTT
 <div><h3>Readings survive an outage</h3><p>Readings, events and other things that never change are accepted while the database is away, kept on disk, and delivered in order when it is back.</p></div>
 <div><h3>Who looked</h3><p>Turn the log on, and every look at the database is logged: who asked, when, for what, and whether it was given or refused.</p></div>
 <div><h3>Made for a global layout</h3><p>The application knows one address, khajana's. Behind it khajana has one database to write to and, if you like, a copy to read from. Where those are can change, and the application stays the same.</p></div>
+<div><h3>Workers</h3><p>Run the same khajana more than once, in one place or several. Any of them answers any request. When one stops, another goes on.</p></div>
 <div><h3>Authentication and authorization</h3><p>Each program proves itself with its key. One list says what it may save and get, and PostgreSQL enforces it, through <a href="https://github.com/ploutos-services/ghera">ghera</a>.</p></div>
 </div></div></section>
 

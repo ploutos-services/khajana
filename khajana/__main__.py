@@ -83,6 +83,7 @@ def prepare() -> None:
         try:
             with b._touch.begin() as conn:
                 conn.execute(text("SET LOCAL lock_timeout = '500ms'"))      # beside a running khajana: never in its way for long
+                conn.execute(text("SELECT pg_advisory_xact_lock(hashtextextended('khajana prepare', 0))"))   # one worker's at a time
                 c.attributes['connection'] = conn
                 command.upgrade(c, 'head')
                 if name := said('KHAJANA_NAME'):

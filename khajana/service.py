@@ -79,6 +79,7 @@ class Khajana:
         self._known = False
         self._stamp: str | None = None                      # of the descriptions as they were read
         self._not_open: dict[str, set[str]] = {}            # kinds whose fence is not yet as the settings say, and who passes it
+        self._shut: dict[str, set[str]] = {}                # kinds another worker fenced by another programs file, and who passes
         self._try_at, self._try_after = 0.0, 1.0
         self._kinds_lock = threading.Lock()
         try:
@@ -114,6 +115,8 @@ class Khajana:
             self._log_is_said(kinds)
             if first:                                       # a program the settings name since the last start sees its kinds
                 self._not_open = self.b.refence()
+            else:
+                self._shut = {n: who for n, who in self.b.shut().items() if n not in self._not_open}
             self._kinds, self._known, self._stamp = kinds, True, stamp
         if self.hold:                                       # not under the lock above: deliver() holds the hold's
             self.hold.remember({n: k.said() for n, k in kinds.items()})
@@ -173,6 +176,8 @@ class Khajana:
         for n in names:
             if program not in self._not_open.get(n, {program}):
                 raise Away(f'{n} is not open to {program} yet, for somebody reads it at length')
+            if program not in self._shut.get(n, {program}):
+                raise Away(f'{n} was closed to {program} by another worker, whose programs file is not this one\'s')
 
     def describe(self, p: Program, name: str, said: Any) -> dict:
         if name not in p.describe:
@@ -180,7 +185,10 @@ class Khajana:
         self.kinds()
         for _ in range(5):
             try:
+                if name in self._shut:                      # or it would be fenced by this file again
+                    raise Away(f'{name} was fenced by another worker, whose programs file is not this one\'s')
                 with self.b.touch(p.name, alone=(name,)) as tx:
+                    self._fresh(tx)
                     before = tx.kinds().get(name)
                     k = describe(name, said, before)
                     if k != before:
@@ -188,6 +196,10 @@ class Khajana:
                 break
             except Raced:
                 continue
+            except Stale:
+                self.learn()
+        else:
+            raise Away('its kinds are being described')
         self.learn()
         return {'kind': name, **k.said()}
 
@@ -291,7 +303,13 @@ class Khajana:
     def deliver(self) -> int:
         """Everything that waits, in the order it was accepted. Away, when the database still is."""
         n = 0
-        if self.hold is None or self.hold.first() is None:
+        if self.hold is None:
+            return n
+        if old := self.hold.old_clashes():
+            for held, why in old:
+                self._clash(held, held['body'], why)
+            self.hold.old_clashes_moved()
+        if self.hold.first() is None:
             return n
         kinds = self.kinds()                                # before the hold's lock, never inside it
         with self.hold.lock:
@@ -300,22 +318,38 @@ class Khajana:
                     self._open(held['program'], self._names(held['body']))
                     answer = self._keep(held['program'], held['person'], Save(held['body'], kinds), held['accepted'])
                     if no := answer.get('refused'):
-                        self.hold.done(held, bare(no), {'things': [held['body']['things'][w['place']] for w in no], 'each': True})
-                    else:
-                        self.hold.done(held)
+                        self._clash(held, {'things': [held['body']['things'][w['place']] for w in no], 'each': True}, bare(no))
                 except NotSaved as e:
-                    self.hold.done(held, bare(e.why))    # not what is there: that is a look
+                    self._clash(held, held['body'], bare(e.why))    # not what is there: that is a look
                 except Wrong as e:
-                    self.hold.done(held, e.why)
+                    self._clash(held, held['body'], e.why)
                 except Unsure:
                     raise Away()
                 except (Away, Stale):
                     raise
                 except Exception:                           # one save that cannot be kept does not stop the others
                     log.exception('a held save of %s cannot be kept', held['program'])
-                    self.hold.done(held, [{'reason': 'the database refused it; the log of khajana says why'}])
+                    self._clash(held, held['body'], [{'reason': 'the database refused it; the log of khajana says why', 'code': 'failed'}])
+                self.hold.done(held)                        # last: a stop before this delivers it again, and adds nothing
                 n += 1
         return n
+
+    def _clash(self, held: dict, body: dict, why: list[dict]) -> None:
+        """Told to its program by any worker, and once, though several held the same save."""
+        digest = hashlib.sha256(dumps([held['program'], held['person'], body]).encode()).hexdigest()
+        try:
+            with self.b.touch('') as tx:
+                tx.clash(digest, held, body, why)
+        except (Unsure, Raced):
+            raise Away()
+
+    def clashes(self, p: Program) -> list[dict]:
+        with self.b.touch('') as tx:
+            return tx.clashes(p.name)
+
+    def clash_seen(self, p: Program, id: int) -> bool:
+        with self.b.touch('') as tx:
+            return tx.clash_seen(p.name, id)
 
     # ── get ───────────────────────────────────────────────────────────────────────────────────────────
     def _line(self, p, person, kind, given, which, asked, request) -> dict:
@@ -479,11 +513,17 @@ class Khajana:
                 another = f'the database is not this copy\'s: {e}'
             except Away:
                 pass
-        h |= self.hold.state() if self.hold else {'held': 0, 'oldest_seconds': 0, 'clashed': 0}
+        h |= self.hold.state() if self.hold else {'held': 0, 'oldest_seconds': 0}
+        try:
+            with self.b.touch('') as tx:
+                h['clashed'] = tx.clashed()
+        except (Away, Unsure):
+            h['clashed'] = None                             # not known: they are in the database
         why = [w for w, bad in (('the database is not reached', h['database'] != 'reached'),
                                 (another, another),
                                 (f'not open yet to every program: {", ".join(sorted(self._not_open))}', self._not_open),
+                                (f'another worker, with another programs file, set the fence of {", ".join(sorted(self._shut))}', self._shut),
                                 ('a save has waited too long', h['oldest_seconds'] > self.held_red),
-                                ('a held save clashed; its program has not seen it', h['clashed'] > 0),
+                                ('a held save clashed; its program has not seen it', h['clashed']),
                                 ('the copy is not reached', h['copy'] is not None and not h['copy']['reached'])) if bad]
         return {'well': not why, 'why': why, **self.about, **h}

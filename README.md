@@ -5,7 +5,7 @@ A library such as SQLAlchemy hides the SQL; khajana wraps it, and makes the stor
 
 By Umesh Mittal. Copyright Ploutos Services LLC, under the Apache License 2.0.
 
-**This is an alpha, 0.2.1.** Every promise below has a test that runs on a real PostgreSQL. It has not yet carried a production
+**This is an alpha, 0.3.0.** Every promise below has a test that runs on a real PostgreSQL. It has not yet carried a production
 application, and the API may still change.
 
 ## What an application gets
@@ -19,6 +19,7 @@ application, and the API may still change.
 - **Readings survive an outage.** Things that never change, such as readings and events, are accepted while the database is away, kept on disk, and delivered in order.
 - **Made for a global layout.** The application knows one address, khajana's. Behind it khajana has one database to write to and, if you like, a copy to read from.
   Where those are belongs to the infrastructure. It can change, and the application stays the same.
+- **Workers.** Run the same khajana more than once before one database. When one stops, another answers.
 - **Who looked.** Turn the log on, and every look at the database is logged, refused ones too.
 - **Authentication and authorization, for programs.** Each proves itself with its key. One list says what it may save and get; PostgreSQL enforces it, by [ghera](https://github.com/ploutos-services/ghera).
 
@@ -140,7 +141,7 @@ is away. In another language, call the same addresses.
 ## Run it yourself
 
 It is tested on Python 3.13 with PostgreSQL 17 and 18, and needs a database of its own, owned by a login that is **no superuser**: PostgreSQL lets a superuser past the fence.
-One khajana serves one application; for a second application, run a second one with a database of its own.
+One khajana serves one application; a second application has its own, with a database of its own.
 
     python3 -m venv venv && venv/bin/pip install -r requirements.txt
     venv/bin/python -m khajana            lists the settings, and: prepare, serve, clear, check, health, about
@@ -156,7 +157,12 @@ Each program that calls has a name and a key, in the file `KHAJANA_PROGRAMS`, wh
 
 After a change to that file, restart khajana.
 
-Several khajanas may stand before one database, one in each place that needs it: they share everything but the saves each holds in an outage. Give them the same programs file and the same `KHAJANA_LOG`.
+**Workers.** One khajana may run as several: the same program, the same version, the same settings, in one place or several. Any of them answers any request, and when one
+stops the others go on. They share the database; there is no first among them. Give each a `KHAJANA_HOLD` of its own, and all the same programs file and `KHAJANA_LOG`.
+
+- The helper takes a list of addresses and uses the next when one does not answer. A proxy can do the same; it goes by the answers, not by `/v1/health`, which is for people.
+- Workers do not make the database fault tolerant. While it is away each holds, in its folder, the things that never change which it accepted. Another worker does not see those until they
+  are delivered, seconds after the database is back. If two workers accepted one reading with different contents, the first delivered is kept and the other is a clash.
 
 `GET /v1/health` needs no key: the version, the database, the copy and how far behind it is, how many saves wait and how long.
 

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0
+
+- Workers: any number of the same khajana before one database, any of which may fail. A held save that clashed is in the database, so every worker tells it.
+- The helper takes a list of addresses, and goes on to the next worker by itself.
+- A worker whose programs file is not the one the fence was set by says so, in place of answering that nothing is there.
+- A database that restarts costs no caller an answer once it is back.
+
 ## 0.2.1
 
 - Several khajanas may stand before one database, one in each place. What is described to one, the others know at once.

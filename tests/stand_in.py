@@ -12,7 +12,7 @@ from khajana.kinds import dumps, time_of
 
 class StandIn:
     def __init__(self):
-        self.d = {'kinds': {}, 'rows': {}, 'looked': [], 'cleared': {}, 'saved': {}}
+        self.d = {'kinds': {}, 'rows': {}, 'looked': [], 'cleared': {}, 'saved': {}, 'clashed': {}}
         self.lock = threading.RLock()
 
     @contextmanager
@@ -31,6 +31,9 @@ class StandIn:
             yield Tx(self.d), 0.0
 
     def refence(self):
+        return {}
+
+    def shut(self):
         return {}
 
     def whose(self):
@@ -137,6 +140,20 @@ class Tx:
     def clear_saved(self, before):
         self.d['saved'].clear()
         return 0
+
+    def clash(self, digest, held, body, why):
+        if all(c['digest'] != digest for c in self.d['clashed'].values()):
+            self.d['clashed'][max(self.d['clashed'], default=0) + 1] = {'digest': digest, **held, 'body': body, 'why': why}
+
+    def clashes(self, program):
+        return [{'id': n, 'person': c['person'], 'accepted': c['accepted'].isoformat(), 'save': c['body'], 'why': c['why']}
+                for n, c in self.d['clashed'].items() if c['program'] == program]
+
+    def clash_seen(self, program, id):
+        return bool(self.d['clashed'].get(id, {}).get('program') == program and self.d['clashed'].pop(id))
+
+    def clashed(self):
+        return len(self.d['clashed'])
 
     def looked(self, line):
         self.d['looked'].append(line)

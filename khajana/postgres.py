@@ -43,6 +43,9 @@ LOOKED = Table('khajana_looked', meta, Column('id', BigInteger, Identity(always=
 SAVED = Table('khajana_saved', meta, Column('program', Text, primary_key=True), Column('id', Text, primary_key=True),
               Column('digest', Text, nullable=False), Column('answer', JSONB, nullable=False),
               Column('at', DateTime(True), server_default=func.now(), nullable=False, index=True))
+CLASHED = Table('khajana_clashed', meta, Column('id', BigInteger, Identity(always=True), primary_key=True),
+                Column('digest', Text, nullable=False, unique=True), Column('program', Text, nullable=False), Column('person', Text),
+                Column('accepted', DateTime(True), nullable=False), Column('body', Text, nullable=False), Column('why', JSONB, nullable=False))
 SELF = Table('khajana_self', meta, Column('name', Text, primary_key=True))
 _tables: dict[tuple, Table] = {}
 _tables_lock = threading.Lock()
@@ -253,8 +256,11 @@ class _Tx:
         return {r.name: describe(r.name, r.said, stored=True) for r in self.c.execute(select(KINDS))}
 
     def stamp(self) -> str:
-        return self.c.scalar(text("SELECT coalesce(md5(string_agg(name || ' ' || extract(epoch FROM described), ',' ORDER BY name)), '') "
-                                  'FROM khajana_kind'))
+        """Of every description, and of who passes each kind's fence."""
+        return self.c.scalar(text(
+            "SELECT coalesce(md5(string_agg(concat_ws(' ', k.name, extract(epoch FROM k.described), obj_description(p.oid, 'pg_policy')), ',' "
+            "ORDER BY k.name)), '') FROM khajana_kind k LEFT JOIN pg_policy p ON p.polrelid = to_regclass('thing_' || k.name) AND p.polname = :p"),
+            {'p': self.b.ghera.d.app_policy})
 
     def describe(self, kind: Kind, program: str) -> None:
         self.c.execute(text("SELECT pg_advisory_xact_lock(hashtextextended('khajana describe', 0))"))
@@ -282,6 +288,20 @@ class _Tx:
 
     def clear_saved(self, before: datetime) -> int:
         return self.c.execute(delete(SAVED).where(SAVED.c.at < before)).rowcount
+
+    def clash(self, digest: str, held: dict, body: dict, why: list[dict]) -> None:
+        self.c.execute(pg_insert(CLASHED).values(digest=digest, program=held['program'], person=held['person'], accepted=held['accepted'],
+                                                 body=dumps(body), why=why).on_conflict_do_nothing(index_elements=['digest']))
+
+    def clashes(self, program: str) -> list[dict]:
+        return [{'id': r.id, 'person': r.person, 'accepted': r.accepted.isoformat(), 'save': loads(r.body), 'why': r.why}
+                for r in self.c.execute(select(CLASHED).where(CLASHED.c.program == program).order_by(CLASHED.c.id))]
+
+    def clash_seen(self, program: str, id: int) -> bool:
+        return id < 2**63 and self.c.execute(delete(CLASHED).where(CLASHED.c.program == program, CLASHED.c.id == id)).rowcount > 0
+
+    def clashed(self) -> int:
+        return self.c.scalar(select(func.count()).select_from(CLASHED))
 
     def looked(self, line: dict) -> None:
         self.c.execute(insert(LOOKED).values(**line))
@@ -346,7 +366,7 @@ class Postgres:
             tenant_setting='khajana.tenant', app_setting='khajana.program', tenant_column='khajana_tenant',
             owners=lambda: {f'thing_{k}': p[0] for k, p in self.owners().items() if p},
             open_to=lambda: {f'thing_{k}': tuple(p[1:]) for k, p in self.owners().items() if p},
-            known=lambda: {'khajana_kind', 'khajana_looked', 'khajana_saved', 'khajana_self', 'khajana_revision'}))
+            known=lambda: {'khajana_kind', 'khajana_looked', 'khajana_saved', 'khajana_self', 'khajana_clashed', 'khajana_revision'}))
 
     @staticmethod
     def _engine(dsn, connections, wait, readonly):
@@ -377,11 +397,7 @@ class Postgres:
     def refence(self) -> dict[str, set[str]]:
         """Each kind whose programs changed, one at a time. A save waits behind this one's wait for a table somebody reads, so
         that is short; and longer than a second, for only then does PostgreSQL call off its own vacuum."""
-        with self.touch('*') as tx:
-            have = {r.kind: r.reach for r in tx.c.execute(text(
-                "SELECT c.relname AS kind, CASE WHEN c.relrowsecurity AND c.relforcerowsecurity THEN obj_description(p.oid, 'pg_policy') END "
-                "AS reach FROM khajana_kind k JOIN pg_class c ON c.oid = to_regclass('thing_' || k.name) "
-                "LEFT JOIN pg_policy p ON p.polrelid = c.oid AND p.polname = :p"), {'p': self.ghera.d.app_policy})}
+        have = self._written()
         wrong = [t for t in self.ghera.d.owners() if t in have and have[t] != self._reach(t)]
         random.shuffle(wrong)                               # so one that is always read does not keep the others waiting
         left, end = {}, time.monotonic() + 5
@@ -394,8 +410,25 @@ class Postgres:
                     tx.c.execute(text("SET LOCAL lock_timeout = '1500ms'"))
                     self.fence(tx.c, {kind})
             except _Read:
-                left[kind] = set((have[t] or ' ').split(' ')[0].split(',')) - {''}
+                left[kind] = self._pass(have[t])
         return left
+
+    def _written(self) -> dict[str, str | None]:
+        with self.touch('*') as tx:
+            return {r.kind: r.reach for r in tx.c.execute(text(
+                "SELECT c.relname AS kind, CASE WHEN c.relrowsecurity AND c.relforcerowsecurity THEN obj_description(p.oid, 'pg_policy') END "
+                "AS reach FROM khajana_kind k JOIN pg_class c ON c.oid = to_regclass('thing_' || k.name) "
+                "LEFT JOIN pg_policy p ON p.polrelid = c.oid AND p.polname = :p"), {'p': self.ghera.d.app_policy})}
+
+    @staticmethod
+    def _pass(reach: str | None) -> set[str]:
+        return set((reach or ' ').split(' ')[0].split(',')) - {''}
+
+    def shut(self) -> dict[str, set[str]]:
+        """Each kind whose fence another worker set by another programs file, and who passes it. Nothing is changed: the worker
+        that started last is right, and two that each put it right would never end."""
+        have, mine = self._written(), self.ghera.d.owners()
+        return {t.removeprefix('thing_'): self._pass(r) for t, r in have.items() if t in mine and r != self._reach(t)}
 
     def whose(self) -> str | None:
         with self.touch('') as tx:
@@ -405,11 +438,12 @@ class Postgres:
     def _with(self, engine, program: str, share=(), alone=()):
         if engine in (self._touch, self._ask) and time.monotonic() < self._silent_until:
             raise Away()
+        began = time.monotonic()
         try:
             conn = engine.connect()
         except OperationalError as e:
-            if engine is self._touch:
-                self._silent_until = time.monotonic() + 1      # the next callers do not each wait to learn the same
+            if engine is self._touch and time.monotonic() - began > .2:
+                self._silent_until = time.monotonic() + 1      # the next callers do not each wait to learn the same; a quick no costs them nothing
             raise Away() from e
         try:
             trans = conn.begin()

@@ -79,7 +79,7 @@ def application(k: Khajana, most_bytes: int = 32 * 2**20, deliver_every: float =
             return 500, {'why': [{'reason': f'khajana failed; its log has {rid}', 'code': 'failed'}]}
 
     def seen(p, person, body, rid, request):
-        if not (k.hold and k.hold.clash_seen(p.name, request.path_params['id'])):
+        if not (k.clash_seen(p, request.path_params['id'])):
             raise Refused('no such clash of yours', 404, 'not_there')
         return {'seen': True}
 
@@ -121,7 +121,7 @@ def application(k: Khajana, most_bytes: int = 32 * 2**20, deliver_every: float =
             n: d.said() for n, d in k.kinds().items() if n in p.save | p.get | p.describe}}), methods=['GET']),
         Route('/v1/kinds/{kind}', door(lambda p, who, body, rid, r: k.describe(p, r.path_params['kind'], body)), methods=['PUT']),
         Route('/v1/looked', door(lambda p, who, body, rid, r: k.looked(p, body)), methods=['POST']),
-        Route('/v1/clashed', door(lambda p, who, body, rid, r: {'clashed': k.hold.clashes(p.name) if k.hold else []}), methods=['GET']),
+        Route('/v1/clashed', door(lambda p, who, body, rid, r: {'clashed': k.clashes(p)}), methods=['GET']),
         Route('/v1/clashed/{id:int}/seen', door(seen), methods=['POST']),
         Route('/v1/health', health, methods=['GET']),
         Route('/actuator/info', info, methods=['GET'])])

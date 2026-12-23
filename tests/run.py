@@ -688,6 +688,111 @@ def two(c, prog, a):
         other.kill()
 
 
+def workers(c, prog, a):
+    """Several workers of one khajana: whichever fails, every call is answered and everything is there once."""
+    import sqlite3
+    sys.path.insert(0, f'{ROOT}/client')
+    import khajana_client as kc
+    os.makedirs(f'{prog.tmp}/second')
+    other = Program(f'{prog.tmp}/second', c)
+    b = other.start()
+    url = lambda x: f'http://127.0.0.1:{x.port}'      # noqa: E731
+    fixed = {'office': kc.Khajana([url(a), url(b)], KEYS['office'], timeout=20, tries=12), 'sensors': kc.Khajana([url(b), url(a)], KEYS['sensors'], timeout=20, tries=12)}
+    k, s = fixed['office'], fixed['sensors']
+
+    def again(p):                                           # started where it was: a worker's address does not change
+        p.p = subprocess.Popen([sys.executable, '-m', 'khajana', 'serve'], env={**p.env, 'KHAJANA_BIND': f'127.0.0.1:{p.port}'}, stdout=p.log, stderr=p.log)
+        return up(Api(p.port), p.p)
+    try:
+        # ── one dies, then the other, under load ──
+        k.save(kc.thing('device', {'id': 'n', 'watts': 0}))
+        stop, failed, done = threading.Event(), [], [0] * 6
+
+        def caller(i):
+            while not stop.is_set():
+                try:
+                    if i % 2:
+                        s.save(kc.thing('reading', {'sensor': f'w{i}', 'at': f'2026-06-01T{done[i] // 3600:02d}:{done[i] // 60 % 60:02d}:{done[i] % 60:02d}Z', 'value': done[i]}))
+                    else:
+                        k.change('device', {'id': 'n'}, lambda d: {'watts': d['watts'] + 1}, tries=60)
+                    done[i] += 1
+                except Exception as e:
+                    failed.append(repr(e))
+        ts = [threading.Thread(target=caller, args=(i,)) for i in range(6)]
+        [t.start() for t in ts]
+        for p in (prog, other, prog):
+            time.sleep(1)
+            p.kill()
+            time.sleep(1)
+            again(p)
+        time.sleep(1)
+        stop.set()
+        [t.join() for t in ts]
+        check('workers: each killed in turn, no call fails', not failed and min(done) > 3, (failed[:3], done))
+        check('… every change counted once', k.one('device', {'id': 'n'})[0]['watts'] == sum(done[::2]), (k.one('device', {'id': 'n'}), done))
+        got = {r['sensor']: r['n'] for r in k.ask("select sensor, count(*) as n from reading where sensor like 'w%' group by sensor")['rows']}
+        check('… every reading is there once', got == {f'w{i}': done[i] for i in (1, 3, 5)}, (got, done))
+        # ── one is cut off from the database ──
+        rd = lambda n, v: {'sensor': 'cut', 'at': f'2026-06-02T00:0{n}:00Z', 'value': v}      # noqa: E731
+        other.kill()
+        whole = other.env['KHAJANA_DATABASE']
+        other.env['KHAJANA_DATABASE'] = f'postgresql://khajana@127.0.0.1:{port()}/khajana'
+        again(other)
+        s.last = 0                                          # the one that is cut off
+        r = s.save(kc.thing('reading', rd(1, 1)))
+        check('workers: one is cut off and would hold; the other saves', not r.get('held') and r['added'] == 1 and b.ask('GET', '/v1/health')[1]['held'] == 1, r)
+        check('… and answers what is asked', k.ask("select value from reading where sensor = 'cut'")['rows'] == [{'value': 1}])
+        other.kill()
+        other.env['KHAJANA_DATABASE'] = whole
+        # ── what an older version kept in its folder ──
+        db = sqlite3.connect(f'{other.env["KHAJANA_HOLD"]}/held.sqlite')
+        db.execute('CREATE TABLE clash (n INTEGER PRIMARY KEY, program TEXT NOT NULL, person TEXT, accepted TEXT NOT NULL, body TEXT NOT NULL, why TEXT NOT NULL)')
+        db.execute("INSERT INTO clash VALUES (7, 'sensors', NULL, '2026-06-01T00:00:00+00:00', '{\"things\":[5]}', '[{\"reason\":\"old\"}]')")
+        db.commit()
+        db.close()
+        again(other)
+        wait('workers: a clash an older version kept in its folder is told by every worker', lambda: [x['why'][0]['reason'] for x in a.ask('GET', '/v1/clashed', who='sensors')[1]['clashed']] == ['old'])
+        wait('… and what the one held adds nothing', lambda: b.ask('GET', '/v1/health')[1]['held'] == 0 and k.ask("select count(*) as n from reading where sensor = 'cut'")['rows'] == [{'n': 1}])
+        a.ask('POST', f"/v1/clashed/{a.ask('GET', '/v1/clashed', who='sensors')[1]['clashed'][0]['id']}/seen", who='sensors')
+        # ── the database away: all hold, one line for one clash ──
+        c.stop('writer')
+        check('workers: all of them hold', s.save(kc.thing('reading', rd(2, 2))).get('held') and s.save(kc.thing('reading', rd(1, 99))).get('held')
+              and all(x.ask('GET', '/v1/health')[1]['held'] == 2 for x in (a, b)), [x.ask('GET', '/v1/health')[1] for x in (a, b)])
+        check('… a clash is not known then, and that is said', a.ask('GET', '/v1/clashed', who='sensors')[0] == 503 and a.ask('GET', '/v1/health')[1]['clashed'] is None)
+        c.start('writer', c.w)
+        wait('… back: each delivered, and there once', lambda: all(x.ask('GET', '/v1/health')[1]['held'] == 0 for x in (a, b))
+             and k.ask("select count(*) as n from reading where sensor = 'cut'")['rows'] == [{'n': 2}])
+        r = b.ask('GET', '/v1/clashed', who='sensors')[1]['clashed']
+        check('… one line for the clash both held', len(r) == 1 and r[0]['save']['things'][0]['thing']['value'] == 99, r)
+        check('… seen at one, gone at the other', b.ask('POST', f"/v1/clashed/{r[0]['id']}/seen", who='sensors')[0] == 200 and a.ask('GET', '/v1/clashed', who='sensors')[1]['clashed'] == []
+              and a.ask('GET', '/v1/health')[0] == 200, a.ask('GET', '/v1/health'))
+        # ── one started with another programs file ──
+        said = json.loads(json.dumps(PROGRAMS))
+        said['programs']['sensors']['get'].remove('reading')
+        said['programs']['sensors']['save'].remove('reading')
+        said['programs']['sensors']['describe'].remove('reading')
+        with open(other.env['KHAJANA_PROGRAMS'], 'w') as f:
+            json.dump(said, f)
+        other.kill()
+        again(other)
+        s1, r = a.get('reading', who='sensors')
+        check('workers: another programs file: refused, and never told that nothing is there', s1 == 503 and 'programs file' in r['why'][0]['reason'], (s1, r))
+        check('… nor in a question, nor by a description that would open it again', a.ask('POST', '/v1/ask', {'sql': 'select count(*) as n from reading'}, 'sensors')[0] == 503
+              and a.ask('PUT', '/v1/kinds/reading', {**READING, 'fields': {**READING['fields'], 'x': 'text'}}, 'sensors')[0] == 503)
+        check('… health says so, and what is open to both goes on', 'programs file' in ' '.join(a.ask('GET', '/v1/health')[1]['why']) and a.get('device')[0] == 200, a.ask('GET', '/v1/health'))
+        with open(other.env['KHAJANA_PROGRAMS'], 'w') as f:
+            json.dump(PROGRAMS, f)
+        other.kill()
+        again(other)
+        wait('… the same file again: well again', lambda: a.get('reading', who='sensors')[0] == 200 and a.ask('GET', '/v1/health')[0] == 200)
+        c.sql('CREATE DATABASE fresh OWNER khajana', 'postgres')
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            got = list(pool.map(lambda _: prog.act('prepare', KHAJANA_DATABASE=f'postgresql://khajana@127.0.0.1:{c.w}/fresh'), range(4)))
+        check('workers: four prepare one database at once', all(rc == 0 for rc, _ in got), got)
+    finally:
+        other.kill()
+
+
 def held_each(c, prog, a):
     """each while the database is away."""
     rd = lambda n, v: T('reading', sensor='h', at=f'2026-06-01T00:0{n}:00Z', value=v)      # noqa: E731
@@ -734,8 +839,8 @@ def helper(c, prog, a):
     class Loses(kc.Khajana):
         lost = 0
 
-        def request(self, method, path, body=None, person=None):
-            said = super().request(method, path, body, person)
+        def _one(self, address, method, path, body=None, person=None):
+            said = super()._one(address, method, path, body, person)
             if path == '/v1/save' and self.lost < 2:
                 self.lost += 1
                 raise kc.Away([{'reason': 'lost', 'code': 'away'}], saved=None)
@@ -759,7 +864,7 @@ def helper(c, prog, a):
     check('keep: khajana away, all of it waits and says why', keep.state()['waiting'] == 102 and 'does not answer' in str(keep.state()['why']), keep.state())
     keep.close()
     b = prog.start()
-    s.address = k.address = f'http://127.0.0.1:{b.port}'
+    s.workers = k.workers = [f'http://127.0.0.1:{b.port}']
     keep = kc.Keep(s, file, lambda *x: told.append(x), longest_wait=1, batch=50)
     check('keep: after both were stopped it all arrives', keep.wait(20), keep.state())
     n = k.ask("select count(*) as n, sum(value) as v from reading where sensor = 'keep'")['rows']
@@ -929,9 +1034,13 @@ def outage(c, prog, a):
     check('… and health says so', a.ask('GET', '/v1/health')[1]['why'] == ['the copy is not reached'], a.ask('GET', '/v1/health'))
     c.start('copy', c.c)
     # connections the pool holds are dead now; nobody is told
-    c.stop('writer')
-    c.start('writer', c.w)
-    check('a restart of the database costs nobody an answer', all(a.one('device', id='lamp2')[0] for _ in range(5)))
+    lost = []
+    for n in range(8):                                      # often enough to meet khajana's own work, which asks the database too
+        c.stop('writer')
+        a.ask('GET', '/v1/health')                          # somebody who meets the database while it is away
+        c.start('writer', c.w)
+        lost += [n for _ in range(5) if not a.one('device', id='lamp2')[0]]
+    check('a restart of the database costs nobody an answer', not lost, lost)
     return a
 
 
@@ -1127,6 +1236,11 @@ def _two(c, prog, a):
     two(c, prog, a)
 
 
+def _workers(c, prog, a):
+    describe(a)
+    workers(c, prog, a)
+
+
 def _helper(c, prog, a):
     describe(a)
     held_each(c, prog, a)
@@ -1305,7 +1419,7 @@ def takes(revision):
 
 PARTS = {'paper': on_paper, 'server': lambda: on_postgres(_server), 'stand-in': on_stand_in, 'meaning': lambda: on_postgres(_meaning, KHAJANA_LOG='on'), 'outage': lambda: on_postgres(_outage),
          'hard': lambda: on_postgres(_hard, 2), 'asking': lambda: on_postgres(_asking), 'large': lambda: on_postgres(_large), 'helper': lambda: on_postgres(_helper),
-         'two': lambda: on_postgres(_two)}
+         'two': lambda: on_postgres(_two), 'workers': lambda: on_postgres(_workers)}
 
 
 def main():

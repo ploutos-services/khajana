@@ -29,8 +29,6 @@ class Hold:
                                              accepted TEXT NOT NULL, body TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS thing (which TEXT NOT NULL, n INTEGER NOT NULL, content TEXT NOT NULL,
                                               PRIMARY KEY (which, n));
-            CREATE TABLE IF NOT EXISTS clash (n INTEGER PRIMARY KEY, program TEXT NOT NULL, person TEXT, accepted TEXT NOT NULL,
-                                              body TEXT NOT NULL, why TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS kind (name TEXT PRIMARY KEY, said TEXT NOT NULL);''')
 
     def put(self, program: str, person: str | None, accepted: datetime, body: dict, things: list[tuple[str, dict]]) -> set[str]:
@@ -61,13 +59,9 @@ class Hold:
             r = self.db.execute('SELECT n, program, person, accepted, body FROM held ORDER BY n LIMIT 1').fetchone()
         return r and {'n': r[0], 'program': r[1], 'person': r[2], 'accepted': datetime.fromisoformat(r[3]), 'body': loads(r[4])}
 
-    def done(self, held: dict, why: list | None = None, body: dict | None = None) -> None:
-        """body: of the save, only what was refused."""
+    def done(self, held: dict) -> None:
         with self.lock:
             self.db.execute('BEGIN IMMEDIATE')
-            if why is not None:
-                self.db.execute('INSERT OR REPLACE INTO clash VALUES (?,?,?,?,?,?)', (
-                    held['n'], held['program'], held['person'], held['accepted'].isoformat(), dumps(body or held['body']), dumps(why)))
             self.db.execute('DELETE FROM thing WHERE n = ?', (held['n'],))
             self.db.execute('DELETE FROM held WHERE n = ?', (held['n'],))
             self.db.execute('COMMIT')
@@ -75,20 +69,20 @@ class Hold:
     def state(self) -> dict:
         with self.lock:
             n, oldest = self.db.execute('SELECT count(*), min(accepted) FROM held').fetchone()
-            clashed = self.db.execute('SELECT count(*) FROM clash').fetchone()[0]
         age = (datetime.now(timezone.utc) - datetime.fromisoformat(oldest)).total_seconds() if oldest else 0
-        return {'held': n, 'oldest_seconds': round(max(age, 0), 1), 'clashed': clashed}
+        return {'held': n, 'oldest_seconds': round(max(age, 0), 1)}
 
-    def clashes(self, program: str) -> list[dict]:
+    def old_clashes(self) -> list[tuple[dict, list]]:
+        """What 0.2.1 and older kept here; since then a clash is in the database, where every worker sees it."""
         with self.lock:
-            return [{'id': r[0], 'person': r[1], 'accepted': r[2], 'save': loads(r[3]), 'why': loads(r[4])} for r in self.db.execute(
-                'SELECT n, person, accepted, body, why FROM clash WHERE program = ? ORDER BY n', (program,))]
+            if not self.db.execute("SELECT 1 FROM sqlite_master WHERE name = 'clash'").fetchone():
+                return []
+            return [({'n': r[0], 'program': r[1], 'person': r[2], 'accepted': datetime.fromisoformat(r[3]), 'body': loads(r[4])}, loads(r[5]))
+                    for r in self.db.execute('SELECT n, program, person, accepted, body, why FROM clash ORDER BY n')]
 
-    def clash_seen(self, program: str, n: int) -> bool:
-        if n >= 2**63:
-            return False
+    def old_clashes_moved(self) -> None:
         with self.lock:
-            return self.db.execute('DELETE FROM clash WHERE program = ? AND n = ?', (program, n)).rowcount > 0
+            self.db.execute('DROP TABLE IF EXISTS clash')
 
     def remember(self, kinds: dict[str, dict]) -> None:
         """The descriptions, so that a khajana started while the database is away can still check a save."""

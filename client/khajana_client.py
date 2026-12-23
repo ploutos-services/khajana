@@ -67,32 +67,53 @@ def thing(kind, fields, mark=None, remove=False, whole=False):
 
 class Khajana:
     def __init__(self, address, key, person=None, timeout=75, tries=4):
-        """address: https://name, http://host:port or unix:/path. tries: how often a save whose answer was lost is sent."""
-        self.address, self.key, self.person, self.timeout, self.tries = address, key, person, timeout, tries
+        """address: https://name, http://host:port or unix:/path; or a list of them, khajana's workers, of which any will do.
+        tries: how often a save whose answer was lost is sent."""
+        self.workers = [address] if isinstance(address, str) else list(address)
+        self.key, self.person, self.timeout, self.tries = key, person, timeout, tries
+        self.last = 0                                           # the worker that answered last
 
     # ── one request ──
-    def _connection(self):
-        if self.address.startswith('unix:'):
+    def _connection(self, address):
+        if address.startswith('unix:'):
             c = http.client.HTTPConnection('khajana', timeout=self.timeout)
             c.sock = socket.socket(socket.AF_UNIX)
             c.sock.settimeout(self.timeout)
-            c.sock.connect(self.address[5:])
+            c.sock.connect(address[5:])
             return c
-        u = urllib.parse.urlsplit(self.address)
-        if u.scheme == 'https':
-            return http.client.HTTPSConnection(u.hostname, u.port or 443, timeout=self.timeout, context=ssl.create_default_context())
-        if u.scheme != 'http':
-            raise ValueError(f'{self.address!r} is not https://name, http://host:port or unix:/path')
-        return http.client.HTTPConnection(u.hostname, u.port or 80, timeout=self.timeout)
+        u = urllib.parse.urlsplit(address)
+        if u.scheme not in ('http', 'https'):
+            raise ValueError(f'{address!r} is not https://name, http://host:port or unix:/path')
+        soon = min(self.timeout, 5)                             # a machine that is gone says nothing; the answer may take longer
+        c = http.client.HTTPSConnection(u.hostname, u.port or 443, timeout=soon, context=ssl.create_default_context()) \
+            if u.scheme == 'https' else http.client.HTTPConnection(u.hostname, u.port or 80, timeout=soon)
+        c.connect()
+        c.sock.settimeout(self.timeout)
+        return c
+
+    def _turn(self):
+        """Every worker once, the one that answered last first."""
+        return [(self.last + n) % len(self.workers) for n in range(len(self.workers))]
 
     def request(self, method, path, body=None, person=None):
+        """For what may be asked twice, which is everything but a save."""
+        for i in (turn := self._turn()):
+            try:
+                said = self._one(self.workers[i], method, path, body, person)
+                self.last = i
+                return said
+            except Away:
+                if i == turn[-1]:
+                    raise
+
+    def _one(self, address, method, path, body=None, person=None):
         head = {'X-Khajana-Key': self.key, 'Content-Type': 'application/json'}
         if person or self.person:
             head['X-Khajana-Person'] = person or self.person
         text = None if body is None else json.dumps(body, default=str)
         c = None
         try:
-            c = self._connection()
+            c = self._connection(address)
             c.request(method, path, text, head)
             r = c.getresponse()
             status, raw = r.status, r.read()
@@ -127,13 +148,22 @@ class Khajana:
         body = {'things': list(things), 'id': id or uuid.uuid4().hex, **({'all': all} if all else {}), **({'each': True} if each else {})}
         unknown = False                                         # whether an earlier try may have been saved
         for n in range(self.tries):
-            try:
-                return self.request('POST', '/v1/save', body, person)
-            except Away as e:
-                unknown = unknown or e.saved is None
-                if n + 1 == self.tries or not (e.saved is None or e.code == 'busy' or unknown):
-                    raise Away(e.why, e.status, None if unknown else False) from e
-                time.sleep(min(.2 * 4 ** n, 5))
+            held, no, again = None, None, False
+            for i in self._turn():
+                try:
+                    said = self._one(self.workers[i], 'POST', '/v1/save', body, person)
+                except Away as e:
+                    unknown, again, no = unknown or e.saved is None, again or e.code == 'busy', e
+                    continue
+                if not said.get('held'):
+                    self.last = i
+                    return said
+                held = held or said                             # it waits there; perhaps another worker reaches the database
+            if held:
+                return held
+            if n + 1 == self.tries or not (unknown or again):
+                raise Away(no.why, no.status, None if unknown else False) from no
+            time.sleep(min(.2 * 4 ** n, 5))
 
     def get(self, kind, person=None, **question):
         return self.request('POST', '/v1/get', {'kind': kind, **question}, person)
