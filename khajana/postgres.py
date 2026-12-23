@@ -14,7 +14,8 @@ import random
 import threading
 import time
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import date, datetime, time as clock
+from decimal import Decimal
 
 from ghera import Declaration, Ghera
 import psycopg2.errors
@@ -27,8 +28,9 @@ from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
 from sqlalchemy.pool import QueuePool
 from sqlalchemy.types import DECIMAL
 
-from .bottom import Away, Now, Question, Raced, Row, Unsure
-from .kinds import Kind, describe, dumps, loads, time_of
+from . import question
+from .bottom import Away, NotThere, Now, Question, Raced, Row, Unsure
+from .kinds import Kind, Wrong, describe, dumps, loads, time_of
 
 meta = MetaData()
 KINDS = Table('khajana_kind', meta, Column('name', Text, primary_key=True), Column('said', JSONB, nullable=False),
@@ -46,7 +48,7 @@ _tables: dict[tuple, Table] = {}
 _tables_lock = threading.Lock()
 
 
-KEY_TYPES = {'text': Text(collation='C'), 'date': Text(collation='C'), 'time': Text(collation='C'), 'whole': BigInteger(),
+KEY_TYPES = {'text': Text(collation='C'), 'long': Text(collation='C'), 'date': Text(collation='C'), 'time': Text(collation='C'), 'whole': BigInteger(),
              'flag': Boolean()}
 
 
@@ -77,15 +79,24 @@ def _is(k: Kind, of, key: dict) -> list:
     return [of.c[f'i_{f}'] == v for f, v in key.items()]
 
 
+def _in_key(k: Kind, f: str) -> bool:
+    """Whether the column holds the value itself; of a long text it holds the sha256, and the text is in the state."""
+    return f in k.identity and k.fields[f] != 'long'
+
+
+def _by_key(k: Kind, f: str, op: str) -> bool:
+    return _in_key(k, f) or f in k.identity and op in ('=', 'in')
+
+
 def _value(k: Kind, f: str, of, state: str):
     """A field as SQL: its column where it identifies the thing, else out of the state; in its own type."""
-    if f in k.identity:
+    if _in_key(k, f):
         return of.c[f'i_{f}']
     if k.fields[f] == 'json':                               # a JSON null and a field never saved are both empty
         return func.nullif(of.c[state].op('->', return_type=JSONB)(literal_column(f"'{f}'", Text)), literal_column("'null'::jsonb"),
                            type_=JSONB)
     raw = of.c[state].op('->>')(literal_column(f"'{f}'", Text))
-    t = k.fields[f]
+    t = k.base(f)
     if t in ('whole', 'number'):
         return cast(raw, DECIMAL)
     if t == 'flag':
@@ -96,6 +107,8 @@ def _value(k: Kind, f: str, of, state: str):
 def _condition(k: Kind, f: str, op: str, v, of, state: str):
     if op == 'in':
         return or_(*[_condition(k, f, '=', x, of, state) for x in v]) if v else literal(False)
+    if op == '=' and f in k.identity and not _in_key(k, f):
+        return of.c[f'i_{f}'] == (hashlib.sha256(v.encode()).hexdigest() if v is not None else None)
     c = _value(k, f, of, state)
     if op in ('=', '!='):
         if v is None:
@@ -112,7 +125,7 @@ def _order(k: Kind, q: Question, of, state: str) -> list:
     for f, down in q.order:
         v = _value(k, f, of, state)
         v = v.desc() if down else v.asc()
-        out.append(v if f in k.identity else v.nulls_last())      # an identifying field is never empty, and has an index
+        out.append(v if _in_key(k, f) else v.nulls_last())      # an identifying field is never empty, and has an index
     return out + _ids(k, of)
 
 
@@ -167,10 +180,10 @@ class _Tx:
             of, state = t, 'change'
         else:
             of = self._merged(kind, t, *at, *[_condition(kind, f, op, v, t, '') for f, op, v in q.where
-                                              if f in kind.identity]).subquery()
+                                              if _by_key(kind, f, op)]).subquery()
             state = 'state'
             s = select(of).where(~of.c.removed, *[_condition(kind, f, op, v, of, state) for f, op, v in q.where
-                                                  if f not in kind.identity])
+                                                  if not _by_key(kind, f, op)])
         if q.newest_for:
             each = [_value(kind, f, of, state) for f in q.newest_for]
             of = s.distinct(*each).order_by(*each, *_order(kind, q, of, state)).subquery()
@@ -178,6 +191,36 @@ class _Tx:
             s = select(of)
         s = s.order_by(*_order(kind, q, of, state)).offset(q.skip or None).limit(q.limit)
         return [self._now(kind, r) for r in self.c.execute(s)]
+
+    def ask(self, kinds: list[Kind], q: question.Question, at: datetime | None, limit: int) -> tuple[list[dict], bool]:
+        """The answer to a question in SQL, and whether there is more. The kinds it names stand before it as tables of their own."""
+        schema = self.c.scalar(text("SELECT n.nspname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+                                    "WHERE c.oid = to_regclass('khajana_kind')"))
+        others = set(self.c.scalars(text('SELECT lower(nspname) FROM pg_namespace')))
+        if bad := {n for n in q.names if n in others and n not in {k.name for k in kinds}}:
+            raise Wrong(f'the question names {", ".join(sorted(bad))}, a schema of the database', 'sql')
+        tables = ', '.join(question.table_of(k, schema, at is not None) for k in kinds)
+        said = f'{"WITH " + tables if tables else ""} SELECT * FROM ({q.sql}) AS its LIMIT {limit + 1}'
+        self.c.execute(text("SET LOCAL search_path TO ''"))
+        try:
+            r = self.c.exec_driver_sql(said, {**q.values, **({'khajana_at': at} if at else {})})
+            names = [c[0] for c in r.cursor.description]
+            if twice := sorted({n for n in names if names.count(n) > 1}):
+                raise Wrong(f'the question answers two columns named {", ".join(twice)}; name them with AS', 'sql')
+            rows = r.fetchall()
+        except DBAPIError as e:
+            code = getattr(e.orig, 'pgcode', None) or ''
+            if e.connection_invalidated or not code or code[:2] in ('08', '53') or code in ('40001', '40P01') \
+                    or code[:2] == '57' and code != '57014':
+                raise
+            if code == '57014':
+                raise Wrong('the question ran for 60 seconds and was stopped', 'too_slow') from e
+            words = getattr(e.orig.diag, 'message_primary', None) or 'the database refuses the question'
+            raise (NotThere if code == '42P01' else Wrong)(words, 'sql') from e
+        except (ValueError, OverflowError) as e:            # such as the time 'infinity', which Python does not have
+            raise Wrong(f'the question answers what cannot be told: {e}', 'sql') from e
+        self.c.execute(text('SET LOCAL search_path TO DEFAULT'))
+        return [{n: _told(n, v) for n, v in zip(names, x)} for x in rows[:limit]], len(rows) > limit
 
     def cleared(self, kind: Kind) -> datetime | None:
         return self.c.execute(select(KINDS.c.cleared).where(KINDS.c.name == kind.name)).scalar()
@@ -207,7 +250,7 @@ class _Tx:
         return gone
 
     def kinds(self) -> dict[str, Kind]:
-        return {r.name: describe(r.name, r.said) for r in self.c.execute(select(KINDS))}
+        return {r.name: describe(r.name, r.said, stored=True) for r in self.c.execute(select(KINDS))}
 
     def describe(self, kind: Kind, program: str) -> None:
         self.c.execute(text("SELECT pg_advisory_xact_lock(hashtextextended('khajana describe', 0))"))
@@ -249,6 +292,27 @@ class _Tx:
         return self.c.execute(delete(LOOKED).where(LOOKED.c.at < before)).rowcount
 
 
+def _told(name: str, v):
+    """A value of an answer as JSON has it. A float that is no number is told as PostgreSQL writes it."""
+    if v is None or isinstance(v, (str, bool, int)):
+        return v
+    if isinstance(v, Decimal):
+        return v if v.is_finite() else str(v)
+    if isinstance(v, float):
+        return v if v - v == 0 else str(v)
+    if isinstance(v, datetime) and v.replace(tzinfo=None) in (datetime.max, datetime.min):
+        raise Wrong(f'the question answers {name} as a time without end, which JSON does not have', 'sql')
+    if isinstance(v, datetime):
+        return time_of(v) if v.tzinfo else v.isoformat()
+    if isinstance(v, (date, clock)):
+        return v.isoformat()
+    if isinstance(v, list):
+        return [_told(name, x) for x in v]
+    if isinstance(v, dict):
+        return v
+    raise Wrong(f'the question answers {name} as a {type(v).__name__}, which JSON does not have; cast it to text, or to a number', 'sql')
+
+
 def _index(kind: str, f: str) -> str:
     return f'by_{hashlib.sha256(f"{kind} {f}".encode()).hexdigest()[:24]}'
 
@@ -271,6 +335,8 @@ class Postgres:
         self.owners = owners or (lambda: {})
         self._touch = self._engine(touch, connections, wait, False)
         self._look = self._engine(look, connections, wait, True) if look else None
+        self._ask = self._engine(touch, 4, wait, True)       # questions wait for each other, and no save for a question
+        self._ask_look = self._engine(look, 4, wait, True) if look else None
         self._wait, self._silent_until = wait, 0.0
         self.ghera = Ghera(Declaration(
             tenant_setting='khajana.tenant', app_setting='khajana.program', tenant_column='khajana_tenant',
@@ -280,7 +346,8 @@ class Postgres:
 
     @staticmethod
     def _engine(dsn, connections, wait, readonly):
-        options = '-c statement_timeout=60000' + (' -c default_transaction_read_only=on' if readonly else '')
+        # a day begins and a date is written the same whichever server answers
+        options = '-c statement_timeout=60000 -c TimeZone=UTC -c DateStyle=ISO' + (' -c default_transaction_read_only=on' if readonly else '')
         return create_engine(dsn, poolclass=QueuePool, pool_size=connections, max_overflow=0, pool_pre_ping=True,
                              json_serializer=dumps, json_deserializer=loads,
                              connect_args={'connect_timeout': wait, 'options': options, 'keepalives_idle': 15,
@@ -332,7 +399,7 @@ class Postgres:
 
     @contextmanager
     def _with(self, engine, program: str, share=(), alone=()):
-        if engine is self._touch and time.monotonic() < self._silent_until:
+        if engine in (self._touch, self._ask) and time.monotonic() < self._silent_until:
             raise Away()
         try:
             conn = engine.connect()
@@ -380,11 +447,19 @@ class Postgres:
         return 0.0 if not r[0] else float(r[1]) if r[1] is not None else float('inf')
 
     @contextmanager
-    def look(self, program: str):
+    def look(self, program: str, engine=None):
         if self._look is None:
             raise Away()
-        with self._with(self._look, program) as conn:
+        with self._with(engine or self._look, program) as conn:
             yield _Tx(conn, self), self._age(conn)
+
+    @contextmanager
+    def touch_ask(self, program: str):
+        with self._with(self._ask, program) as conn:
+            yield _Tx(conn, self)
+
+    def look_ask(self, program: str):
+        return self.look(program, self._ask_look)
 
     def health(self) -> dict:
         out: dict = {'database': 'reached', 'copy': None}

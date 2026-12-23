@@ -28,7 +28,7 @@ def save(mark=None, status=200, **thing):
 
 
 print('describe a kind of thing, once')
-ask('PUT', '/v1/kinds/lamp', {'identity': ['id'], 'fields': {'id': 'text', 'room': 'text', 'watts': 'number'}, 'log_gets': True})
+ask('PUT', '/v1/kinds/lamp', {'identity': ['id'], 'fields': {'id': 'text', 'room': 'text', 'watts': 'number'}})
 print('save one, and get it back with its mark')
 save(room='porch', watts=9)
 one = {'kind': 'lamp', 'which': {'id': lamp}}
@@ -40,6 +40,9 @@ save(mark, status=409, room='attic')
 print('it is in the hall now, and its history is all there')
 assert ask('POST', '/v1/get', one)['things'][0]['thing']['room'] == 'hall'
 ask('POST', '/v1/get', {**one, 'history': True})
+print('how many watts are in each room, asked in SQL')
+rows = ask('POST', '/v1/ask', {'sql': 'select room, sum(watts) as watts from lamp where id = :id group by room', 'with': {'id': lamp}})['rows']
+assert rows == [{'room': 'hall', 'watts': 9}]
 print('who looked at it')
 ask('POST', '/v1/looked', {'from': '2020-01-01T00:00:00Z', 'to': '2100-01-01T00:00:00Z', 'kind': 'lamp'})
 print('khajana works')

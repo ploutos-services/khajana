@@ -25,6 +25,7 @@ services:
       KHAJANA_PROGRAMS: /var/lib/khajana/programs.json
       KHAJANA_BIND: 0.0.0.0:8080
       KHAJANA_HOLD: /var/lib/khajana
+      KHAJANA_LOG: 'on'
     volumes: &files
       - ./demo:/demo:ro
       - held:/var/lib/khajana

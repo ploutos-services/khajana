@@ -79,4 +79,7 @@ def _check(door: Door, key: str) -> None:
     back = step('getting it back', 'POST', '/v1/get', one)['things']
     if not back or back[0]['thing']['word'] != word or back[0]['mark'] != new or new == mark:
         raise _Another(f'what was got back is not what was saved: {json.dumps(back)[:300]}')
+    rows = step('asking in SQL', 'POST', '/v1/ask', {'sql': 'SELECT count(*) AS n FROM khajana_check WHERE id = :id', 'with': {'id': 'proof'}})['rows']
+    if rows != [{'n': 1}]:
+        raise NotWorking(f'a question in SQL answers {json.dumps(rows)[:300]}')
     step('refusing a save with an old mark', 'POST', '/v1/save', thing(secrets.token_hex(8), mark), 409)

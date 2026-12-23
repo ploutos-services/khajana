@@ -15,6 +15,7 @@ Settings, all from the environment:
     KHAJANA_HELD_RED   health is red when a save has waited longer than these seconds (300)
     KHAJANA_KEEP       how many days history is kept, by kind, "looks" for the log, and
                        "saves" for the ids of saves: reading=400,looks=2000,saves=30
+    KHAJANA_LOG        on: every look at this database is logged; off, or not set: none is
     KHAJANA_BIND       host:port, or unix:/path                          KHAJANA_MOST   things in one answer (10000)
     KHAJANA_ENV        which ground this is                              KHAJANA_NAME   which application's copy this is
     KHAJANA_COMMIT     set by the image
@@ -40,7 +41,7 @@ from .check import Door, NotWorking, check
 from .hold import Hold
 from .kinds import Wrong
 from .postgres import Postgres
-from .service import Khajana, owners, programs
+from .service import Khajana, Unsaid, owners, programs
 
 
 def need(name: str) -> str:
@@ -52,6 +53,13 @@ def need(name: str) -> str:
 
 def said(name: str) -> str | None:
     return os.environ.get(name, '').strip() or None
+
+
+def log_looks() -> bool | None:
+    v = said('KHAJANA_LOG')
+    if v not in (None, 'on', 'off'):
+        raise SystemExit(f'KHAJANA_LOG is on or off, and not {v!r}')
+    return v and v == 'on'
 
 
 def about() -> dict:
@@ -115,7 +123,9 @@ def serve() -> None:
     try:
         k = Khajana(b, progs, Hold(folder) if folder else None, int(os.environ.get('KHAJANA_MOST', '10000')),
                     float(os.environ.get('KHAJANA_HELD_RED', '300')),
-                    about={**about(), 'since': datetime.now(timezone.utc).isoformat(timespec='seconds')})
+                    about={**about(), 'since': datetime.now(timezone.utc).isoformat(timespec='seconds')}, log_looks=log_looks())
+    except Unsaid as e:
+        raise SystemExit(str(e))
     except Others as e:
         raise SystemExit(f'KHAJANA_NAME is {said("KHAJANA_NAME")!r}, and KHAJANA_DATABASE is another\'s: {e}')
     host, _, port = bind.rpartition(':')
@@ -150,7 +160,10 @@ def health() -> None:
 
 def clear() -> None:
     b, progs = bottom()
-    k = Khajana(b, progs, about=about())
+    try:
+        k = Khajana(b, progs, about=about(), log_looks=log_looks())
+    except Unsaid as e:
+        raise SystemExit(str(e))
     for part in filter(None, need('KHAJANA_KEEP').split(',')):
         name, _, days = part.strip().partition('=')
         if not days.isdigit() or int(days) < 1:

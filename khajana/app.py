@@ -3,6 +3,7 @@ there is one, in X-Khajana-Person.
 
     POST /v1/save            200 saved · 409 not saved, and why · 503 the database is away
     POST /v1/get             200 · 503
+    POST /v1/ask             a question in SQL: 200 · 422, with the database's words · 503
     PUT  /v1/kinds/{kind}    describe a kind        GET /v1/kinds
     POST /v1/looked          who looked at what, between two times
     GET  /v1/clashed         held saves that clashed      POST /v1/clashed/{id}/seen
@@ -42,10 +43,10 @@ def application(k: Khajana, most_bytes: int = 32 * 2**20, deliver_every: float =
                 async for part in request.stream():
                     body += part
                     if len(body) > most_bytes:
-                        raise Refused(f'a body holds at most {most_bytes} bytes', 413)
+                        raise Refused(f'a body holds at most {most_bytes} bytes', 413, 'malformed')
                 status, said = await run_in_threadpool(_act, act, request, bytes(body), rid)
             except Refused as e:
-                status, said = e.status, {'refused': str(e)}
+                status, said = e.status, {'refused': str(e), 'code': e.code}
             if status in (401, 403) or status >= 500:
                 log.warning('%s %s %s %s', rid, request.method, request.url.path, status)
             return Response(dumps(said), status, {'X-Request-ID': rid}, 'application/json')
@@ -61,25 +62,25 @@ def application(k: Khajana, most_bytes: int = 32 * 2**20, deliver_every: float =
                 raise Wrong('the body is not JSON')
             return 200, act(p, request.headers.get('x-khajana-person') or None, said, rid, request)
         except Refused as e:
-            return e.status, {'refused': str(e)}
+            return e.status, {'refused': str(e), 'code': e.code}
         except (Wrong, RecursionError) as e:
-            return 422, ({'saved': False} if saving else {}) | {'why': [{'reason': str(e) if isinstance(e, Wrong) else 'too deep'}]}
+            return 422, ({'saved': False} if saving else {}) | {'why': e.why if isinstance(e, Wrong) else [{'reason': 'too deep', 'code': 'malformed'}]}
         except NotSaved as e:
             return 409, {'saved': False, 'why': e.why}
         except Away as e:
-            return 503, ({'saved': False} if saving else {}) | {'why': [{'reason': 'the database is away' + (f': {e}' if str(e) else '')}],
+            return 503, ({'saved': False} if saving else {}) | {'why': [{'reason': 'the database is away' + (f': {e}' if str(e) else ''), 'code': 'away'}],
                                                                'again': True}
         except Unsure:
-            return 503, {'saved': None, 'why': [{'reason': 'the database went while saving; send the same save again'}], 'again': True}
+            return 503, {'saved': None, 'why': [{'reason': 'the database went while saving; send the same save again', 'code': 'unsure'}], 'again': True}
         except PoolFull:
-            return 503, ({'saved': False} if saving else {}) | {'why': [{'reason': 'khajana is busy'}], 'again': True}
+            return 503, ({'saved': False} if saving else {}) | {'why': [{'reason': 'khajana is busy', 'code': 'busy'}], 'again': True}
         except Exception:
             log.exception('%s %s %s failed', rid, request.method, request.url.path)
-            return 500, {'why': [{'reason': f'khajana failed; its log has {rid}'}]}
+            return 500, {'why': [{'reason': f'khajana failed; its log has {rid}', 'code': 'failed'}]}
 
     def seen(p, person, body, rid, request):
         if not (k.hold and k.hold.clash_seen(p.name, request.path_params['id'])):
-            raise Refused('no such clash of yours', 404)
+            raise Refused('no such clash of yours', 404, 'not_there')
         return {'seen': True}
 
     async def health(request: Request) -> Response:
@@ -115,6 +116,7 @@ def application(k: Khajana, most_bytes: int = 32 * 2**20, deliver_every: float =
     return Starlette(lifespan=life, routes=[
         Route('/v1/save', door(lambda p, who, body, rid, r: k.save(p, who, body, rid)), methods=['POST']),
         Route('/v1/get', door(lambda p, who, body, rid, r: k.get(p, who, body, rid)), methods=['POST']),
+        Route('/v1/ask', door(lambda p, who, body, rid, r: k.ask(p, who, body, rid)), methods=['POST']),
         Route('/v1/kinds', door(lambda p, who, body, rid, r: {'kinds': {
             n: d.said() for n, d in k.kinds().items() if n in p.save | p.get | p.describe}}), methods=['GET']),
         Route('/v1/kinds/{kind}', door(lambda p, who, body, rid, r: k.describe(p, r.path_params['kind'], body)), methods=['PUT']),

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.0
+
+- Ask in SQL: `POST /v1/ask`. Each kind is a table of what is true now, or was at a time.
+- The log of who looked is one switch for the database, `KHAJANA_LOG=on`. `log_gets` on a kind is gone; a database that used it does not start until the switch is said.
+- A save may judge each thing on its own (`each`), say these are all a thing's fields (`whole`), and hold a thing twice if both are alike.
+- `number(2)` rounds; `long` is a text of any length that may identify a thing; a whole number for a text is kept as its digits.
+- `if_away`: the newest, and a copy only when the database is away.
+- Every refusal has a code, and every bad thing is named at once. `already` says that another save had made it so.
+- A helper for Python: `client/khajana_client.py`.
+
 ## 0.1.0
 
 The first published version, an alpha: save and get, kinds, marks, save ids, history, whole lists, the log of who looked, saves

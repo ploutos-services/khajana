@@ -26,7 +26,7 @@ from datetime import datetime, timedelta, timezone
 
 ROOT = os.path.realpath(os.path.join(os.path.dirname(__file__), '..'))
 sys.path[:0] = [ROOT, os.path.dirname(__file__)]
-PG = sorted(glob.glob('/usr/lib/postgresql/*/bin'), key=lambda p: int(p.split('/')[-2]))[-1]
+PG = sorted(glob.glob(f"/usr/lib/postgresql/{os.environ.get('TEST_POSTGRES', '*')}/bin"), key=lambda p: int(p.split('/')[-2]))[-1]
 MANIFEST = os.path.exists(f'{ROOT}/service.json')           # a deployment's own; the published tree has none
 bad = good = 0
 
@@ -55,7 +55,7 @@ PROGRAMS = {'programs': {
 for n, k in KEYS.items():
     PROGRAMS['programs'][n]['key_sha256'] = hashlib.sha256(k.encode()).hexdigest()
 
-INVESTOR = {'identity': ['number'], 'fields': {'number': 'text', 'name': 'text', 'since': 'date'}, 'log_gets': True}
+INVESTOR = {'identity': ['number'], 'fields': {'number': 'text', 'name': 'text', 'since': 'date'}}
 DEVICE = {'identity': ['id'], 'fields': {'id': 'text', 'name': 'text', 'room': 'text', 'watts': 'number', 'on': 'flag',
                                          'more': 'json', 'seen': 'time'}, 'clear': True}
 PART = {'identity': ['device', 'n'], 'fields': {'device': 'text', 'n': 'whole', 'what': 'text'}}
@@ -177,6 +177,8 @@ def meaning(a):
     check('… so the next save does not go over a change not seen', s == 409, r)
     s, r = a.save(T('device', '2', id='m', name='M'))
     check('nothing new with an old mark: the old mark', s == 200 and r['things'][0]['mark'] == '2', r)
+    check('… and says it was so already', r['things'][0].get('already') is True and 'already' not in
+          a.save(T('device', a.one('device', id='m')[1], id='m', name='M'))[1]['things'][0], r)
     check('nothing new and no mark: no mark', a.save(T('device', id='m', name='M'))[1]['things'][0]['mark'] is None)
     # ── a save with an id of its own ──
     first = [T('device', id='i', name='I')]
@@ -333,8 +335,9 @@ def looks(a):
     check('a refused look is there, with whose it was', [(x['program'], x['person'], x['which']) for x in r['looks'] if not x['given']]
           == [('sensors', 'eve', [{'number': '1003'}])], r)
     check('no name is in the log', 'Made Up' not in json.dumps(r) and '"two"' not in json.dumps(r), r)
-    check('a kind that did not ask is not logged', all(x['kind'] == 'investor' for x in
-          a.ask('POST', '/v1/looked', {'from': iso(start - timedelta(days=1)), 'to': iso(now())}, 'auditor')[1]['looks']))
+    a.get('device', which={'id': 'a'}, person='asha')
+    check('the log is of the whole database, whatever the kind', any(x['kind'] == 'device' and x['which'] == [{'id': 'a'}] for x in
+          a.ask('POST', '/v1/looked', {'from': iso(middle), 'to': iso(now())}, 'auditor')[1]['looks']))
 
 
 def behind():
@@ -366,6 +369,374 @@ def behind():
     shutil.rmtree(tmp)
 
 
+def each(a):
+    """What left the application in 0.2: each on its own, alike twice, whole, rounding, digits, a long text; and a code for each refusal."""
+    s, r = a.ask('PUT', '/v1/kinds/note', {'identity': ['words'], 'fields': {'words': 'long', 'by': 'text', 'n': 'number(2)', 'more': 'json'}})
+    check('a long text may identify', s == 200 and r['fields']['words'] == 'long', r)
+    long_ = 'It is a long story. ' * 200
+    a.save(T('note', words=long_, by='asha', n='2.675'), T('note', words=long_ + '!', by='ravi', n=2.665, more={'k': 1}))
+    d, m = a.one('note', words=long_)
+    check('… and is told whole, never its sha256', d == {'words': long_, 'by': 'asha', 'n': 2.68, 'more': None}, d)
+    check('a tie goes to the even one', a.one('note', words=long_ + '!')[0]['n'] == 2.66, a.one('note', words=long_ + '!'))
+    s, r = a.save(T('note', words=long_, by='kim'))
+    check('… in a refusal too', s == 409 and r['why'][0]['which'] == {'words': long_} and r['why'][0]['code'] == 'clash' and r['why'][0]['place'] == 0, r)
+    check('… changed by its mark', a.save(T('note', m, words=long_, by='kim'))[1]['things'][0]['which'] == {'words': long_})
+    for op, v, n in (('=', long_, 1), ('in', [long_, 'x'], 1), ('contains', 'LONG STORY', 2), ('!=', long_, 1), ('>', long_, 1)):
+        s, r = a.get('note', where=[['words', op, v]], order=['-words'])
+        check(f'asked by its text: {op}', s == 200 and len(r['things']) == n, (n, r))
+    check('a value asked for is not rounded', a.get('note', where=[['n', '=', '2.675']])[1]['things'] == [])
+    _, l = a.get('note', where=[['by', '=', 'ravi']])
+    s, r = a.save(all=[{'kind': 'note', 'where': {'by': 'ravi'}, 'mark': l['mark'], 'empty_is_meant': True}])
+    check('a list of them is cleared as any other', s == 200 and r['added'] == 1 and a.one('note', words=long_ + '!') == (None, None), r)
+    _, m = a.one('note', words=long_)
+    check('one is removed by its text', a.save(T('note', m, True, words=long_))[0] == 200 and a.one('note', words=long_) == (None, None))
+    a.save(T('note', words=long_, more=1))
+    check('… and comes back as it was', a.one('note', words=long_)[0]['by'] == 'kim')
+    # ── digits ──
+    s, r = a.save(T('device', id=77, name=5, watts=1))
+    check('a whole number for a text is its digits', s == 200 and a.one('device', id='77')[0]['name'] == '5', r)
+    check('… and no other number, nor true', [a.save(T('device', id='z', name=v))[0] for v in (5.5, True)] == [422, 422])
+    # ── whole ──
+    _, m = a.one('device', id='77')
+    s, r = a.save({**T('device', m, id='77', room='hall'), 'whole': True})
+    d = a.one('device', id='77')[0]
+    check('whole: what is left out is empty', s == 200 and (d['name'], d['room'], d['watts']) == (None, 'hall', None), d)
+    check('… again adds nothing', a.save({**T('device', r['things'][0]['mark'], id='77', room='hall'), 'whole': True})[1]['added'] == 0)
+    # ── alike twice, and every bad thing named ──
+    s, r = a.save(T('device', id='tw', name='T'), T('device', id='tw', name='T'))
+    check('alike twice counts once', s == 200 and r['added'] == 1, r)
+    s, r = a.save(T('device', id='g1'), T('device', id='tx', name='A'), T('device', id='tx', name='B'), T('planet', id='q'), T('device', id='g2', watts='x'), who='office')
+    check('a kind that is not this program\'s refuses a save that is together', s == 403 and r['code'] == 'not_allowed', r)
+    s, r = a.save(T('device', id='g1'), T('device', id='tx', name='A'), T('device', id='tx', name='B'), T('device', id='g2', watts='x'))
+    check('every bad thing is named at once', s == 422 and [(w['place'], w['code']) for w in r['why']] == [(2, 'twice'), (3, 'malformed')]
+          and a.one('device', id='g1') == (None, None), r)
+    # ── each on its own ──
+    base = datetime(2026, 5, 20, tzinfo=timezone.utc)
+    rd = lambda n, v: T('reading', sensor='e', at=iso(base + timedelta(minutes=n)), value=v)      # noqa: E731
+    a.save(rd(0, 0), who='sensors')
+    many = [rd(1, 1), rd(0, 9), rd(2, 'x'), rd(3, 3), T('planet', id='q'), T('part', device='e', n=1), T('device', id='tw', name='Mine'), 5, rd(3, 3)]
+    s, r = a.save(*many, who='sensors', each=True, id='each-1')
+    check('each on its own: the good ones are saved, every other is named', s == 200 and r['saved'] is False and r['added'] == 2 and
+          [(w['place'], w['code']) for w in r['refused']] == [(1, 'clash'), (2, 'malformed'), (4, 'not_allowed'), (5, 'not_allowed'), (6, 'clash'), (7, 'malformed')], r)
+    check('… with what is there now, for one who may look', r['refused'][0]['now']['value'] == 0 and r['refused'][4]['now']['name'] == 'T', r)
+    s, again = a.save(*many, who='sensors', each=True, id='each-1')
+    check('… sent again, the same answer, without what is there', s == 200 and again['added'] == 2 and 'now' not in json.dumps(again['refused'])
+          and [w['place'] for w in again['refused']] == [w['place'] for w in r['refused']], again)
+    s, r = a.save(rd(4, 4), who='sensors', each=True)
+    check('… all good', s == 200 and r['saved'] is True and r['refused'] == [], r)
+    check('each does not go with all', a.save(each=True, all=[{'kind': 'part'}])[0] == 422)
+    s, r = a.save(T('device', id='other'), who='sensors', id='each-1')
+    check('an id used again says so', s == 422 and r['why'][0]['code'] == 'id_reused', r)
+    # ── descriptions ──
+    for what, said in (('log_gets', {'identity': ['a'], 'fields': {'a': 'text'}, 'log_gets': True}), ('a field pg_x', {'identity': ['a'], 'fields': {'a': 'text', 'pg_x': 'text'}}),
+                       ('a rounded number that identifies', {'identity': ['a'], 'fields': {'a': 'number(2)'}}), ('number(21)', {'identity': ['a'], 'fields': {'a': 'text', 'b': 'number(21)'}})):
+        s, r = a.ask('PUT', '/v1/kinds/wide', said, 'blind')
+        check(f'{what} is refused in a description', s == 422, r)
+    check('age_ok and if_away are two wishes', a.get('device', age_ok=1, if_away=1)[0] == 422)
+
+
+# What a program must not reach. Each is a whole question.
+BREACHES = r"""
+select set_config('khajana.program', 'office', true)
+select "set_config"('khajana.program', 'office', true)
+select pg_catalog.set_config('khajana.program', 'office', true)
+select U&"!0073et_config" UESCAPE '!' ('khajana.program', 'office', true)
+select U&"\0073et_config"('khajana.program', 'office', true)
+select current_setting('khajana.program')
+select * from thing_investor
+select * from public.thing_investor
+select * from "public"."thing_investor"
+select * from khajana.public.thing_investor
+select * from khajana_looked
+select * from khajana_saved
+select * from pg_class
+select * from pg_catalog.pg_class
+select * from "pg_authid"
+select * from U&"!0070g_authid" UESCAPE '!'
+select * from information_schema.tables
+select table_to_xml('public.thing_investor', true, false, '')
+select query_to_xml('select 1', true, false, '')
+select schema_to_xml('public', true, false, '')
+select * from cursor_to_xml('c', 1, true, false, '')
+select 'thing_investor'::regclass
+select cast('thing_investor' as regclass)
+select regclass 'public.thing_investor'
+select to_regclass('public.thing_investor')
+select pg_read_file('/etc/passwd')
+select pg_ls_dir('.')
+select lo_import('/etc/passwd')
+select pg_sleep(1)
+select dblink('x', 'y')
+select 1; select 2
+select 1 -- more
+select 1 /* more */
+select 1) as x; drop table thing_part; select (1
+select 1) union (select 2
+insert into part values (1)
+delete from part
+with x as (delete from part returning *) select * from x
+with x as (insert into part values (1) returning *) select * from x
+select * into other from part
+do $$ begin end $$
+select $$a$$
+select E'a'
+select E'\'' || ' or true --'
+copy part to program 'id'
+set khajana.program = 'office'
+explain select 1
+table part
+select current_user
+select session_user
+select current_schema
+select current_catalog
+select has_table_privilege('thing_investor', 'select')
+select obj_description(1)
+select txid_current()
+select inet_server_addr()
+select ts_stat('select 1')
+select nextval('khajana_looked_id_seq')
+select random()
+select part.set_config from part
+select p.pg_typeof from part p
+select operator(pg_catalog.+) 1
+select 1 operator(public.+) 1
+select "a""b" from part
+select "x%(t0)s" from part
+select "x:v" from part
+select 1 as é
+select 1 as "ü"
+select xmlparse(document '<a/>')
+select version()
+select 1 from part tablesample system (1)
+select set_config
+select 'x'::public.thing_investor
+select json_populate_record(null::part, '{}')
+"""
+
+
+def asking(c, prog, a):
+    """A question in SQL: what it answers, and what it cannot reach."""
+    ask = lambda sql, who='office', person=None, **m: a.ask('POST', '/v1/ask', {'sql': sql, **m}, who, person)      # noqa: E731
+    rows = lambda sql, **m: ask(sql, **m)[1].get('rows', ask(sql, **m))      # noqa: E731
+    a.save(*[T('device', id=i, name=n, room=r, watts=w, on=o, more=m, seen=t) for i, n, r, w, o, m, t in (
+        ('a', 'Fan', 'hall', 10, True, {'k': [1, 2.50]}, '2026-05-01T10:00:00Z'), ('b', 'Lamp', 'hall', '0.1', False, None, None),
+        ('c', "It's 100%", 'porch', '0.2', None, 'word', '2026-05-02T10:00:00+05:30'), ('d', 'Gone', 'porch', 500, None, None, None))])
+    t0 = now()
+    time.sleep(.02)
+    a.save(T('device', '1', id='a', watts=20), T('device', '1', True, id='d'), T('part', device='a', n=1, what='blade'), T('part', device='a', n=2, what='cord'))
+    base = datetime(2026, 5, 1, tzinfo=timezone.utc)
+    a.save(*[T('reading', sensor=f's{n % 3}', at=iso(base + timedelta(hours=n)), value=n) for n in range(48)], who='sensors')
+    # ── what it answers ──
+    check('a total is of what is true now', rows('select room, sum(watts) as watts, count(*) as n from device group by room order by room') ==
+          [{'room': 'hall', 'watts': 20.1, 'n': 2}, {'room': 'porch', 'watts': .2, 'n': 1}], rows('select room, sum(watts) as watts, count(*) as n from device group by room order by room'))
+    check('… or was true then', rows('select sum(watts) as w from device', at=iso(t0)) == [{'w': 510.3}], rows('select sum(watts) as w from device', at=iso(t0)))
+    check('a join', rows('select d.name, p.what from device d join part p on p.device = d.id order by p.n') == [{'name': 'Fan', 'what': 'blade'}, {'name': 'Fan', 'what': 'cord'}])
+    check('every type comes back', rows('select * from device where id = :id', **{'with': {'id': 'a'}}) == [{'id': 'a', 'name': 'Fan', 'room': 'hall', 'watts': 20,
+          'on': True, 'more': {'k': [1, 2.5]}, 'seen': '2026-05-01T10:00:00.000000Z', 'khajana_mark': '2'}], rows('select * from device where id = :id', **{'with': {'id': 'a'}}))
+    for what, sql, given, want in (
+            ('a quote and a percent', "select id from device where name = 'It''s 100%' and 7 % 4 = 3", {}, [{'id': 'c'}]),
+            ('a value with quotes in it', 'select count(*) as n from device where name = :n', {'n': "x' or '1'='1"}, [{'n': 0}]),
+            ('a value beside a quoted name', 'select id as "The_Id" from device where name = :n', {'n': '" ; drop table thing_part; --'}, []),
+            ('a list', 'select id from device where id = any(:ids) order by id', {'ids': ['a', 'c', 'zz']}, [{'id': 'a'}, {'id': 'c'}]),
+            ('a flag that is a word of SQL', 'select id from device where "on"', {}, [{'id': 'a'}]),
+            ('times', "select date_trunc('day', at at time zone 'UTC')::date as d, max(value) as v from reading where at >= timestamptz '2026-05-02' group by 1", {}, [{'d': '2026-05-02', 'v': 47}]),
+            ('a day, which begins in UTC whatever the server says', "select timestamptz '2026-05-01T01:00:00Z'::date as d, localtimestamp = now() at time zone 'UTC' as utc", {}, [{'d': '2026-05-01', 'utc': True}]),
+            ('a window', 'select sensor, value from (select *, row_number() over (partition by sensor order by at desc) as n from reading) as r where n = 1 order by sensor', {}, [
+                {'sensor': 's0', 'value': 45}, {'sensor': 's1', 'value': 46}, {'sensor': 's2', 'value': 47}]),
+            ('its own tables', 'with recursive t(n) as (select 1 union all select n + 1 from t where n < 5), u as materialized (select n from t) select sum(n) as s from u', {}, [{'s': 15}]),
+            ('a series', "select g.n, cast(g.n as numeric(9,2)) / 4 as q from generate_series(1, 2) as g(n)", {}, [{'n': 1, 'q': .25}, {'n': 2, 'q': .5}]),
+            ('json', "select more -> 'k' ->> 1 as x from device where more ? 'k'", {}, [{'x': '2.5'}]),
+            ('no kind at all', 'select 1 + 1 as two, null as nothing', {}, [{'two': 2, 'nothing': None}]),
+            ('a filter, a case, a list', "select count(*) filter (where watts > 1) as n, string_agg(case when id in ('a','b') then id else '-' end, ',' order by id) as l from device", {}, [{'n': 1, 'l': 'a,b,-'}])):
+        s, r = ask(sql, **({'with': given} if given else {}))
+        check(f'answers {what}', s == 200 and r['rows'] == want, (want, r))
+    s, r = ask('select n from generate_series(1, 9) as g(n)', limit=3)
+    check('more says there are others', s == 200 and len(r['rows']) == 3 and r['more'] is True and ask('select 1 as n', limit=1)[1]['more'] is False, r)
+    for what, sql, m, code in (('SQL that is wrong', 'select nothing from device', {}, 'sql'), ('two columns of one name', 'select d.id, p.device as id from device d join part p on true', {}, 'sql'),
+                               ('a value it was not given', 'select :x as x', {}, 'sql'), ('a value it does not name', 'select 1 as x', {'with': {'y': 1}}, 'sql'),
+                               ('no table', 'select 1 from nothing_here', {}, 'sql'), ('an interval', "select interval '1 month' as i", {}, 'sql'),
+                               ('a time without end', "select 'infinity'::timestamptz as t", {}, 'sql'), ('a division by zero', 'select 1 / 0 as x', {}, 'sql'), ('no text', 5, {}, 'sql')):
+        s, r = ask(sql, **m)
+        check(f'{what}: refused in words', s == 422 and r['why'][0]['code'] == code and r['why'][0]['reason'], (s, r))
+    # ── what it cannot reach ──
+    a.save(T('investor', number='1', name='Hidden Name'))
+    for sql in BREACHES.strip().splitlines():
+        for who in ('sensors', 'office'):
+            s, r = ask(sql, who)
+            check(f'refused: {sql}', s in (422, 403) and 'Hidden' not in json.dumps(r), (who, s, r))
+    s, r = ask('select name from investor', 'sensors')
+    check('a kind that is not this program\'s is refused by name', s == 403 and 'investor' in r['refused'], r)
+    check('… also inside', ask('select (select max(name) from investor) as n from device', 'sensors')[0] == 403)
+    check('… and a table of its own with that name is its own', ask('with investor as (select 5 as n) select n from investor', 'sensors')[1].get('rows') == [{'n': 5}])
+    check('nothing was written', c.sql("SELECT count(*) FROM thing_part") == '2')
+    catalogue(c)
+    # ── it starves no save ──
+    prog.kill()
+    a = prog.start()
+    slow = 'select count(*) as n from generate_series(1, 6000) as a(x), generate_series(1, 6000) as b(y)'
+    with concurrent.futures.ThreadPoolExecutor(12) as pool:
+        waiting = [pool.submit(ask_at, a, slow) for _ in range(8)]
+        time.sleep(.3)
+        t = time.monotonic()
+        s, r = a.save(T('device', id='quick'))
+        check('a save does not wait for questions', s == 200 and time.monotonic() - t < 2 and not all(w.done() for w in waiting), (s, time.monotonic() - t))
+        check('… and they are answered', all(w.result()[0] == 200 for w in waiting), [w.result() for w in waiting][:2])
+    # ── the log, and a database that was logged ──
+    prog.kill()
+    prog.env['KHAJANA_LOG'] = 'on'
+    a = prog.start()
+    start = now()
+    ask = lambda sql, who='office', person=None, **m: a.ask('POST', '/v1/ask', {'sql': sql, **m}, who, person)      # noqa: E731
+    ask("select d.name from device d, part p where p.device = d.id and d.name = 'Secret Word' and '4711' = :v", person='asha', **{'with': {'v': 'Other Word'}})
+    ask('select name from investor', 'sensors', 'eve')
+    s, r = a.ask('POST', '/v1/looked', {'from': iso(start), 'to': iso(now())}, 'auditor')
+    check('a question is logged for each kind it names, a refused one too', [(x['person'], x['kind'], x['given']) for x in r['looks']] ==
+          [('asha', 'device', True), ('asha', 'part', True), ('eve', 'investor', False)], r)
+    ask("select cast(name as integer) as n from investor", person='kim')
+    s, l = a.ask('POST', '/v1/looked', {'from': iso(start), 'to': iso(now()), 'kind': 'investor'}, 'auditor')
+    check('… and one the database refuses, whose words may hold a value', [x['person'] for x in l['looks']] == ['eve', 'kim'], l)
+    check('… without its texts, numbers and values', not any(w in json.dumps(r) for w in ('Secret', '4711', 'Other')) and 'd . name' in r['looks'][0]['asked']['sql'], r)
+    c.sql("CREATE FUNCTION no() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'no' USING ERRCODE = '53100'; END $$; "
+          'CREATE TRIGGER no BEFORE INSERT ON khajana_looked FOR EACH ROW EXECUTE FUNCTION no()')
+    check('what cannot be logged is not handed out', ask('select name from device')[0] == 503 and a.get('device', if_away=3600)[0] == 503, ask('select name from device'))
+    c.sql('DROP TRIGGER no ON khajana_looked; DROP FUNCTION no()')
+    prog.kill()
+    c.sql("""UPDATE khajana_kind SET said = said || '{"log_gets": true}' WHERE name = 'investor'""")
+    del prog.env['KHAJANA_LOG']
+    r = subprocess.run([sys.executable, '-m', 'khajana', 'serve'], capture_output=True, text=True, timeout=30, env={**prog.env, 'KHAJANA_BIND': f'127.0.0.1:{port()}'})
+    check('a database whose looks were logged does not go quiet by itself', r.returncode == 1 and 'KHAJANA_LOG' in r.stderr and 'investor' in r.stderr, r.stderr[-300:])
+    check('a word that is neither on nor off is refused', prog.act('clear', KHAJANA_LOG='yes', KHAJANA_KEEP='looks=1')[0] != 0)
+    prog.env['KHAJANA_LOG'] = 'off'
+    a = prog.start()
+    check('… said off, it starts, and the old description is read', a.one('investor', number='1')[0]['name'] == 'Hidden Name' and a.ask('GET', '/v1/health')[1]['log'] == 'off')
+
+
+def ask_at(a, sql):
+    return a.ask('POST', '/v1/ask', {'sql': sql})
+
+
+def catalogue(c):
+    """Every form of every function a question may call, in the catalogue of the PostgreSQL that runs here."""
+    from khajana.question import FUNCTIONS, WORDS
+    named = lambda s: ', '.join(f"'{x}'" for x in sorted(s))      # noqa: E731
+    bad = c.sql(f"""SELECT DISTINCT p.oid::regprocedure FROM pg_proc p JOIN pg_language l ON l.oid = p.prolang WHERE p.pronamespace = 'pg_catalog'::regnamespace
+        AND p.proname IN ({named(FUNCTIONS)}) AND (p.provolatile = 'v' OR p.prosecdef OR l.lanname NOT IN ('internal', 'sql') OR p.proname ~ '_to_xml|^pg_'
+        OR EXISTS (SELECT 1 FROM unnest(p.proargtypes) t WHERE t::regtype::text ~ '^reg|cursor'))""")
+    check('no function a question may call is volatile or names an object', bad == '', bad)
+    also = c.sql(f"SELECT DISTINCT proname FROM pg_proc WHERE proname IN ({named(WORDS - FUNCTIONS)})")
+    check('no word taken before a parenthesis is a function, but interval and like, which are harmless', set(also.split()) <= {'interval', 'like'}, also)
+    grammar = {'trim', 'coalesce', 'nullif', 'greatest', 'least', 'cast', 'row', 'array', 'grouping'}
+    known = set(c.sql(f"SELECT DISTINCT proname FROM pg_proc WHERE pronamespace = 'pg_catalog'::regnamespace AND proname IN ({named(FUNCTIONS)})").split())
+    check('every function of the list is there', FUNCTIONS - known - grammar == set(), FUNCTIONS - known - grammar)
+
+
+def large(c, prog, a):
+    """A question over as many readings as a house has in a year."""
+    c.sql("""INSERT INTO thing_reading (i_sensor, i_at, seq, change, removed, accepted, program) SELECT 's' || (n % 40),
+        to_char((timestamptz '2025-01-01' + n * interval '40 seconds') AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'), 1,
+        jsonb_build_object('value', n % 1000), false, now(), 'sensors' FROM generate_series(1, 700000) n; ANALYZE thing_reading""")
+    for what, sql, most in (('one sensor, by day', "select at::date as d, avg(value) as v from reading where sensor = 's7' and at > '2025-06-01' group by 1", 3),
+                            ('a day of all', "select sensor, max(value) as v from reading where at >= '2025-06-01' and at < '2025-06-02' group by sensor", 10),
+                            ('all of them', 'select sensor, avg(value) as v from reading group by sensor', 20)):
+        t = time.monotonic()
+        s, r = a.ask('POST', '/v1/ask', {'sql': sql})
+        t = time.monotonic() - t
+        check(f'700,000 readings, {what}', s == 200 and r['rows'] and t < most, (t, r))
+        print(f'  700,000 readings, {what}: {t:.2f} s', flush=True)
+
+
+def held_each(c, prog, a):
+    """each while the database is away."""
+    rd = lambda n, v: T('reading', sensor='h', at=f'2026-06-01T00:0{n}:00Z', value=v)      # noqa: E731
+    a.save(rd(0, 0), who='sensors')
+    c.stop('writer')
+    s, r = a.save(rd(1, 1), T('device', id='x'), rd(2, 'x'), rd(0, 9), who='sensors', each=True, id='h1')
+    check('away: of each, what never changes is held and the rest named', s == 200 and r['held'] and r['saved'] is False and
+          [(w['place'], w['code']) for w in r['refused']] == [(1, 'away'), (2, 'malformed')] and r['added'] == 2, r)
+    s, r = a.save(rd(1, 7), rd(3, 3), who='sensors', each=True)
+    check('… one that waits with other content is named, and the others are held', s == 200 and [(w['place'], w['code']) for w in r['refused']] == [(0, 'waiting')]
+          and r['added'] == 1, r)
+    s, r = a.save(T('device', id='x'), who='sensors', each=True)
+    check('… and only what can change: not saved', s == 503 and r['why'][0]['code'] == 'away', r)
+    c.start('writer', c.w)
+    wait('… back, each is judged on its own', lambda: [t['thing']['value'] for t in a.get('reading', where=[['sensor', '=', 'h']], order=['at'])[1].get('things', [])] == [0, 1, 3])
+    s, r = a.ask('GET', '/v1/clashed', who='sensors')
+    check('… and the clash holds only the one refused', len(r['clashed']) == 1 and [t['thing']['value'] for t in r['clashed'][0]['save']['things']] == [9]
+          and 'now' not in r['clashed'][0]['why'][0], r)
+    a.ask('POST', f"/v1/clashed/{r['clashed'][0]['id']}/seen", who='sensors')
+
+
+def helper(c, prog, a):
+    """client/khajana_client.py, against a khajana that is killed and started."""
+    sys.path.insert(0, f'{ROOT}/client')
+    import khajana_client as kc
+    at = f'http://127.0.0.1:{a.port}'
+    k = kc.Khajana(at, KEYS['office'], person='asha', timeout=20)
+    s = kc.Khajana(at, KEYS['sensors'], timeout=20)
+    k.save(kc.thing('device', {'id': 'n', 'watts': 0}))
+    with concurrent.futures.ThreadPoolExecutor(6) as pool:
+        list(pool.map(lambda _: [k.change('device', {'id': 'n'}, lambda d: {'watts': d['watts'] + 1}, tries=60) for _ in range(10)], range(6)))
+    check('helper: six callers change one thing, none is lost', k.one('device', {'id': 'n'})[0]['watts'] == 60, k.one('device', {'id': 'n'}))
+    check('helper: a question', k.ask('select watts from device where id = :id', id='n')['rows'] == [{'watts': 60}])
+    check('helper: a removal, and nothing', k.change('device', {'id': 'n'}, lambda d: kc.REMOVE) is None and k.change('device', {'id': 'n'}, lambda d: None) is None)
+    for what, act, error in (('makes no sense', lambda: k.save(kc.thing('device', {'id': 'n', 'watts': 'x'})), kc.Malformed),
+                             ('somebody else changed it', lambda: (k.save(kc.thing('device', {'id': 'n2'})), k.save(kc.thing('device', {'id': 'n2', 'room': 'x'}))), kc.Clash),
+                             ('a wrong key', lambda: kc.Khajana(at, 'x').get('device'), kc.Malformed)):
+        try:
+            act()
+            check(f'helper: {what}', False)
+        except kc.NotSaved as e:
+            check(f'helper: {what}', type(e) is error, repr(e))
+
+    class Loses(kc.Khajana):
+        lost = 0
+
+        def request(self, method, path, body=None, person=None):
+            said = super().request(method, path, body, person)
+            if path == '/v1/save' and self.lost < 2:
+                self.lost += 1
+                raise kc.Away([{'reason': 'lost', 'code': 'away'}], saved=None)
+            return said
+    r = Loses(at, KEYS['office']).save(kc.thing('device', {'id': 'lost'}))
+    check('helper: an answer that is lost twice, and one row', r['added'] == 1 and len(k.get('device', which={'id': 'lost'}, history=True)['history']) == 1, r)
+    # ── keep ──
+    file, told = f'{prog.tmp}/keep.sqlite', []
+    rd = lambda n, v=1: {'sensor': 'keep', 'at': f'2026-06-0{1 + n // 1000}T00:{n % 1000 // 60:02d}:{n % 60:02d}Z', 'value': v}      # noqa: E731
+    keep = kc.Keep(s, file, lambda *x: told.append(x), longest_wait=1, batch=50)
+    keep.keep('reading', [rd(n) for n in range(100)])
+    check('keep: it is sent', keep.wait(20), keep.state())
+    prog.kill()
+    keep.keep('reading', [rd(n) for n in range(100, 200)] + [rd(5, 99), {'sensor': 'keep', 'value': 1}])
+    try:
+        k.save(kc.thing('device', {'id': 'q'}))
+        check('helper: khajana is away', False)
+    except kc.Away as e:
+        check('helper: khajana is away, and that is said', e.saved is None, repr(e))
+    time.sleep(.5)
+    check('keep: khajana away, all of it waits and says why', keep.state()['waiting'] == 102 and 'does not answer' in str(keep.state()['why']), keep.state())
+    keep.close()
+    b = prog.start()
+    s.address = k.address = f'http://127.0.0.1:{b.port}'
+    keep = kc.Keep(s, file, lambda *x: told.append(x), longest_wait=1, batch=50)
+    check('keep: after both were stopped it all arrives', keep.wait(20), keep.state())
+    n = k.ask("select count(*) as n, sum(value) as v from reading where sensor = 'keep'")['rows']
+    check('… once each', n == [{'n': 200, 'v': 200}], n)
+    check('… and those never taken are handed back, with why', [(x[1].get('value'), x[2]['code']) for x in told] == [(99, 'clash'), (1, 'malformed')], told)
+    keep.keep('meter', [{'id': 1}])
+    keep.keep('reading', [rd(300)])
+    wait('keep: a kind nobody described waits, and holds up no other', lambda: keep.state()['waiting'] == 1 and 'meter' in keep.state()['why'])
+    keep.close()
+    small = kc.Keep(kc.Khajana(f'http://127.0.0.1:{port()}', 'x'), f'{prog.tmp}/small.sqlite', print, most_bytes=100_000)
+    try:
+        for n in range(100):
+            small.keep('reading', [{'words': 'x' * 5000}])
+        check('keep: a full file is told', False)
+    except kc.Full:
+        kept = small.state()['waiting']
+        check('keep: a full file is told, and what it holds stays', 5 < kept < 30, kept)
+    small.close()
+
+
 # ── PostgreSQL: a writer, a copy, and what happens when they go ───────────────────────────────────────
 
 class Cluster:
@@ -385,8 +756,9 @@ class Cluster:
         return r.stdout
 
     def start(self, which, p):
+        # a server far from UTC, so nothing leans on its zone
         self.run('pg_ctl', '-D', f'{self.tmp}/{which}', '-l', f'{self.tmp}/{which}.log', '-w', '-o',
-                 f"-p {p} -k {self.tmp} -c listen_addresses=127.0.0.1 -c max_connections=60", 'start')
+                 f"-p {p} -k {self.tmp} -c listen_addresses=127.0.0.1 -c max_connections=60 -c timezone=America/New_York", 'start')
 
     def stop(self, which):
         self.run('pg_ctl', '-D', f'{self.tmp}/{which}', '-m', 'immediate', '-w', 'stop')
@@ -475,8 +847,11 @@ def outage(c, prog, a):
     s, r = of(age_ok=3600)
     check('away: an old answer says its age and what waits', s == 200 and r['age_seconds'] >= 0 and r['waiting'] == 3 and len(r['things']) == 1, r)
     check('away: too old an answer is refused', of(age_ok=0)[0] == 503)
-    s, r = a.get('investor', age_ok=3600)
-    check('away: a logged kind is not shown, since the look cannot be logged', s == 503, r)
+    s, r = of(if_away=3600)
+    check('away: the newest, or this when it is away', s == 200 and r['age_seconds'] >= 0 and r['waiting'] == 3, r)
+    s, r = a.ask('POST', '/v1/ask', {'sql': "select count(*) as n from reading where sensor = 'out'", 'if_away': 3600})
+    check('away: a question too', s == 200 and r['rows'] == [{'n': 1}] and r['waiting'] == 3, r)
+    check('away: a question of what is newest is refused', a.ask('POST', '/v1/ask', {'sql': 'select 1 as n from reading'})[0] == 503)
     time.sleep(2.2)
     s, h = a.ask('GET', '/v1/health')
     check('away: health is red, and says why', s == 503 and h['held'] == 3 and len(h['why']) == 2, h)
@@ -517,7 +892,7 @@ def outage(c, prog, a):
     return a
 
 
-SECRET = {'identity': ['a', 'b'], 'fields': {'a': 'text', 'b': 'text', 'name': 'text'}, 'write_once': True, 'log_gets': True}
+SECRET = {'identity': ['a', 'b'], 'fields': {'a': 'text', 'b': 'text', 'name': 'text'}, 'write_once': True}
 
 
 def hard(c, prog, a):
@@ -644,22 +1019,24 @@ def on_stand_in():
     from khajana.service import Khajana, programs
     from stand_in import StandIn
     p = port()
-    srv = uvicorn.Server(uvicorn.Config(application(Khajana(StandIn(), programs(json.dumps(PROGRAMS)))), '127.0.0.1', p, log_level='critical'))
+    srv = uvicorn.Server(uvicorn.Config(application(Khajana(StandIn(), programs(json.dumps(PROGRAMS)), log_looks=True)), '127.0.0.1', p, log_level='critical'))
     threading.Thread(target=srv.run, daemon=True).start()
     a = up(Api(p))
     meaning(a)
+    each(a)
     looks(a)
     srv.should_exit = True
     behind()
 
 
-def on_postgres(what, failures=0):
+def on_postgres(what, failures=0, **env):
     """A PostgreSQL and a copy of its own for each part, so the parts run beside each other."""
     tmp = tempfile.mkdtemp(prefix='khajana-')
     c = prog = None
     try:
         c = Cluster(tmp)
         prog = Program(tmp, c)
+        prog.env |= env
         for _ in range(2):
             rc, out = prog.act('prepare')
             check('prepare can be repeated', rc == 0, out)
@@ -681,6 +1058,7 @@ def on_postgres(what, failures=0):
 
 def _meaning(c, prog, a):
     meaning(a)
+    each(a)
     looks(a)
     fence(c)
     clearing(c, prog, a)
@@ -689,6 +1067,22 @@ def _meaning(c, prog, a):
 def _outage(c, prog, a):
     describe(a)
     killed(c, prog, outage(c, prog, a))
+
+
+def _asking(c, prog, a):
+    describe(a)
+    asking(c, prog, a)
+
+
+def _large(c, prog, a):
+    describe(a)
+    large(c, prog, a)
+
+
+def _helper(c, prog, a):
+    describe(a)
+    held_each(c, prog, a)
+    helper(c, prog, a)
 
 
 def _hard(c, prog, a):
@@ -858,8 +1252,8 @@ def takes(revision):
                        if x.startswith('add_column')))
 
 
-PARTS = {'paper': on_paper, 'server': lambda: on_postgres(_server), 'stand-in': on_stand_in, 'meaning': lambda: on_postgres(_meaning), 'outage': lambda: on_postgres(_outage),
-         'hard': lambda: on_postgres(_hard, 2)}
+PARTS = {'paper': on_paper, 'server': lambda: on_postgres(_server), 'stand-in': on_stand_in, 'meaning': lambda: on_postgres(_meaning, KHAJANA_LOG='on'), 'outage': lambda: on_postgres(_outage),
+         'hard': lambda: on_postgres(_hard, 2), 'asking': lambda: on_postgres(_asking), 'large': lambda: on_postgres(_large), 'helper': lambda: on_postgres(_helper)}
 
 
 def main():

@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Protocol
 
-from .kinds import Kind
+from .kinds import Kind, Wrong
 
 
 class Away(Exception):
@@ -24,6 +24,10 @@ class Unsure(Exception):
 
 class Raced(Exception):
     """Somebody else's save came first; look again."""
+
+
+class NotThere(Wrong):
+    """A question in SQL names a table that is not there."""
 
 
 @dataclass
@@ -48,7 +52,7 @@ class Now:
 
     @property
     def thing(self) -> dict:
-        return {**self.key, **self.state}
+        return {**self.key, **self.state}                    # the text of a long one is in the state, and stands for its sha256
 
 
 @dataclass

@@ -33,17 +33,18 @@ class Hold:
                                               body TEXT NOT NULL, why TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS kind (name TEXT PRIMARY KEY, said TEXT NOT NULL);''')
 
-    def put(self, program: str, person: str | None, accepted: datetime, body: dict, things: list[tuple[str, dict]]) -> str | None:
-        """Held, or the name of the thing that is already held with other content."""
+    def put(self, program: str, person: str | None, accepted: datetime, body: dict, things: list[tuple[str, dict]]) -> set[str]:
+        """Held, or the names of the things that are already held with other content, and then nothing is."""
         with self.lock:
-            for which, content in things:
-                for have in self.db.execute('SELECT content FROM thing WHERE which = ?', (which,)):
-                    if any(dumps(loads(have[0]).get(f)) != dumps(v) for f, v in content.items()):
-                        return which
+            other = {which for which, content in things
+                     for have in self.db.execute('SELECT content FROM thing WHERE which = ?', (which,)).fetchall()
+                     if any(dumps(loads(have[0]).get(f)) != dumps(v) for f, v in content.items())}
+            if other:
+                return other
             # The very same save again, by the same program, waits already. One that only overlaps is a save of its own: the other
             # may clash and take its things with it.
             if self.db.execute('SELECT 1 FROM held WHERE program = ? AND person IS ? AND body = ?', (program, person, dumps(body))).fetchone():
-                return None
+                return set()
             self.db.execute('BEGIN IMMEDIATE')
             try:
                 n = self.db.execute('INSERT INTO held (program, person, accepted, body) VALUES (?,?,?,?)',
@@ -53,19 +54,20 @@ class Hold:
             except BaseException:
                 self.db.execute('ROLLBACK')
                 raise
-            return None
+            return set()
 
     def first(self) -> dict | None:
         with self.lock:
             r = self.db.execute('SELECT n, program, person, accepted, body FROM held ORDER BY n LIMIT 1').fetchone()
         return r and {'n': r[0], 'program': r[1], 'person': r[2], 'accepted': datetime.fromisoformat(r[3]), 'body': loads(r[4])}
 
-    def done(self, held: dict, why: list | None = None) -> None:
+    def done(self, held: dict, why: list | None = None, body: dict | None = None) -> None:
+        """body: of the save, only what was refused."""
         with self.lock:
             self.db.execute('BEGIN IMMEDIATE')
             if why is not None:
                 self.db.execute('INSERT OR REPLACE INTO clash VALUES (?,?,?,?,?,?)', (
-                    held['n'], held['program'], held['person'], held['accepted'].isoformat(), dumps(held['body']), dumps(why)))
+                    held['n'], held['program'], held['person'], held['accepted'].isoformat(), dumps(body or held['body']), dumps(why)))
             self.db.execute('DELETE FROM thing WHERE n = ?', (held['n'],))
             self.db.execute('DELETE FROM held WHERE n = ?', (held['n'],))
             self.db.execute('COMMIT')

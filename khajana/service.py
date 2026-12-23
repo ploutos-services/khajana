@@ -10,19 +10,24 @@ from datetime import datetime, timezone
 from typing import Any, Callable
 
 from . import __version__
-from .bottom import Away, Bottom, Others, Raced, Unsure
+from .bottom import Away, Bottom, NotThere, Others, Raced, Unsure
 from .hold import Hold
 from .kinds import Kind, Wrong, describe, dumps, loads, time_of
-from .rules import Get, NotSaved, Save, _object
+from .question import Question
+from .rules import Get, NotSaved, Save, _object, ages, bare
 
 log = logging.getLogger('khajana')
 
 
 class Refused(Exception):
     """The caller is known, or not, and may not do this."""
-    def __init__(self, words: str, status: int = 403):
+    def __init__(self, words: str, status: int = 403, code: str = 'not_allowed'):
         super().__init__(words)
-        self.status = status
+        self.status, self.code = status, code
+
+
+class Unsaid(Others):
+    """Whether looks are logged was said of a kind, by a khajana that kept it there, and is not said by the settings."""
 
 
 class Program:
@@ -61,8 +66,10 @@ def _utc() -> datetime:
 
 class Khajana:
     def __init__(self, bottom: Bottom, progs: dict[str, Program], hold: Hold | None = None, most: int = 10_000,
-                 held_red: float = 300, clock: Callable[[], datetime] = _utc, about: dict | None = None):
+                 held_red: float = 300, clock: Callable[[], datetime] = _utc, about: dict | None = None,
+                 log_looks: bool | None = None):
         self.b, self.programs, self.hold, self.most, self.held_red, self.clock = bottom, progs, hold, most, held_red, clock
+        self.said, self.log = log_looks, bool(log_looks)     # one switch for the database: every look at it is logged, or none
         self.about = about or {}                            # which copy this is, said in its health
         self._kinds: dict[str, Kind] = {}
         self._known = False
@@ -75,7 +82,8 @@ class Khajana:
             raise
         except (Away, Unsure):
             if hold:
-                self._kinds = {n: describe(n, s) for n, s in hold.remembered().items()}
+                self._kinds = {n: describe(n, s, stored=True) for n, s in hold.remembered().items()}
+                self._log_is_said(self._kinds)
 
     # ── who ───────────────────────────────────────────────────────────────────────────────────────────
     def program(self, key: str | None) -> Program:
@@ -85,6 +93,11 @@ class Khajana:
             raise Refused('no program has this key', 401)
         return found[0]
 
+    def _log_is_said(self, kinds: dict[str, Kind]) -> None:
+        """A database whose looks were logged does not go quiet by itself."""
+        if self.said is None and (were := sorted(n for n, k in kinds.items() if k.log_gets)):
+            raise Unsaid(f'the looks at {", ".join(were)} were logged; say whether they still are, with KHAJANA_LOG=on or KHAJANA_LOG=off')
+
     # ── the descriptions ──────────────────────────────────────────────────────────────────────────────
     def learn(self) -> None:
         with self._kinds_lock:
@@ -93,6 +106,7 @@ class Khajana:
                 raise Others(f'it is that of the copy {whose!r}')
             with self.b.touch('') as tx:
                 kinds = tx.kinds()
+            self._log_is_said(kinds)
             if first:                                       # a program the settings name since the last start sees its kinds
                 self._not_open = self.b.refence()
             self._kinds, self._known = kinds, True
@@ -153,22 +167,26 @@ class Khajana:
     # ── save ──────────────────────────────────────────────────────────────────────────────────────────
     def save(self, p: Program, person: str | None, body: Any, request: str | None = None) -> dict:
         names = self._names(body)
+        each = isinstance(body, dict) and body.get('each') is True      # then a kind it may not save refuses that thing alone
         for n in sorted(names):
-            if n not in p.save:
+            if n not in p.save and not each:
                 raise Refused(f'{p.name} does not save {n}')
         kinds = self.kinds()
         if names - set(kinds):
             kinds = self.kinds(sorted(names - set(kinds))[0])
-        s = Save(body, kinds)
-        self._open(p.name, names)
+        s = Save(body, kinds, p.save if each else None)
+        self._open(p.name, s.kinds)
         accepted = self.clock()
         try:
             self.deliver()
-            return self._keep(p.name, person, s, accepted)
+            answer = self._keep(p.name, person, s, accepted)
+            if answer.get('refused'):
+                answer = {**answer, 'refused': self._may_see(p, person, answer['refused'], kinds, request)}
+            return answer
         except NotSaved as e:
             raise NotSaved(self._may_see(p, person, e.why, kinds, request))
         except Away:
-            if not s.write_once:
+            if not s.write_once and not (s.each and any(i[0].write_once for i in s.items)):
                 raise
             return self._held(p, person, body, s, accepted)
         except Unsure:
@@ -188,22 +206,38 @@ class Khajana:
     def _held(self, p: Program, person, body, s: Save, accepted: datetime) -> dict:
         if self.hold is None:
             raise Away()
-        which = self.hold.put(p.name, person, accepted, body, [(f'{k.name} {dumps(key)}', rest) for k, key, rest, _, _ in s.items])
-        if which:
-            name, _, key = which.partition(' ')
-            raise NotSaved([{'kind': name, 'which': loads(key), 'reason': f'{name} is write-once, and this one is waiting to be '
-                             'kept with other content', 'now': None, 'mark': None}])
-        return {'saved': True, 'held': True, 'added': len(s.items),
-                'things': [{'kind': k.name, 'which': key, 'mark': '1'} for k, key, _, _, _ in s.items]}
+        items = [i for i in s.items if i[0].write_once]
+
+        def no(i, reason, code):
+            at = (i[0].name, dumps(i[1]))
+            return {'place': s.place[at], 'kind': i[0].name, 'which': s.which[at], 'reason': reason, 'code': code, 'now': None, 'mark': None}
+        refused = s.wrong + [no(i, 'the database is away, and what can change is not kept meanwhile', 'away')
+                             for i in s.items if not i[0].write_once]
+        things = body.get('things', [])
+        with self.hold.lock:
+            while items:
+                if s.each:                                  # what is held is what may still be kept, and is judged again one by one
+                    body = {'things': [things[s.place[(i[0].name, dumps(i[1]))]] for i in items], 'each': True}
+                other = self.hold.put(p.name, person, accepted, body, [(f'{i[0].name} {dumps(i[1])}', i[2]) for i in items])
+                if not other:
+                    break
+                waits = [i for i in items if f'{i[0].name} {dumps(i[1])}' in other]
+                refused += [no(i, f'{i[0].name} is write-once, and this one is waiting to be kept with other content', 'waiting') for i in waits]
+                if not s.each:
+                    raise NotSaved(refused)
+                items = [i for i in items if i not in waits]
+        return {'saved': not refused, 'held': bool(items), 'added': len(items),
+                'things': [{'kind': i[0].name, 'which': s.which[(i[0].name, dumps(i[1]))], 'mark': '1'} for i in items],
+                **({'refused': sorted(refused, key=lambda w: w['place'])} if s.each else {})}
 
     def _may_see(self, p: Program, person, why: list[dict], kinds, request) -> list[dict]:
         """A refusal shows what is there now: a look like any other, for those who may look."""
         shown = {}
         for w in why:
-            if w['now'] is not None:
+            if w.get('now') is not None:
                 if w['kind'] not in p.get:
                     w['now'] = None
-                elif kinds[w['kind']].log_gets:
+                elif self.log:
                     shown.setdefault(w['kind'], []).append(w['which'])
         if shown:
             try:
@@ -227,12 +261,15 @@ class Khajana:
             while held := self.hold.first():
                 try:
                     self._open(held['program'], self._names(held['body']))
-                    self._keep(held['program'], held['person'], Save(held['body'], kinds), held['accepted'])
-                    self.hold.done(held)
+                    answer = self._keep(held['program'], held['person'], Save(held['body'], kinds), held['accepted'])
+                    if no := answer.get('refused'):
+                        self.hold.done(held, bare(no), {'things': [held['body']['things'][w['place']] for w in no], 'each': True})
+                    else:
+                        self.hold.done(held)
                 except NotSaved as e:
-                    self.hold.done(held, [{n: w[n] for n in ('kind', 'which', 'reason')} for w in e.why])    # not what is there: that is a look
+                    self.hold.done(held, bare(e.why))    # not what is there: that is a look
                 except Wrong as e:
-                    self.hold.done(held, [{'reason': str(e)}])
+                    self.hold.done(held, e.why)
                 except Unsure:
                     raise Away()
                 except Away:
@@ -255,43 +292,98 @@ class Khajana:
             kinds = self.kinds(name)
         k = kinds.get(name) if isinstance(name, str) else None
         if not isinstance(name, str) or name not in p.get:
-            if k and k.log_gets:
+            if k and self.log:
                 which = body.get('which')
                 with self.b.touch(p.name) as tx:
                     tx.looked(self._line(p, person, name, False, [which] if isinstance(which, dict) else [], self._asked(body), request))
             raise Refused(f'{p.name} does not get {name}')
         g = Get(body, kinds, self.most)
-        self._open(p.name, [name])
+        return self._look(p, {name}, g.age_ok, g.if_away, self.b.touch, self.b.look, g.answer,
+                          lambda which: [self._line(p, person, name, True, which, self._asked(body), request)])
+
+    def _look(self, p: Program, names: set[str], age_ok, if_away, touch, look, answer, lines) -> dict:
+        """What a get and a question have in common: what waits goes first, whose answer it may be, and the log."""
+        self._open(p.name, sorted(names))
         for _ in range(5):
             try:
                 self.deliver()
-                if g.age_ok and not k.log_gets and not (self.hold and self.hold.first()):
+                if age_ok and not self.log and not (self.hold and self.hold.first()):
                     try:                                    # a copy will do, if it is young enough
-                        with self.b.look(p.name) as (tx, age):
-                            if age <= g.age_ok:
-                                return {**g.answer(tx)[0], 'age_seconds': round(age, 1)}
+                        with look(p.name) as (tx, age):
+                            if age <= age_ok:
+                                return {**answer(tx)[0], 'age_seconds': round(age, 1)}
                     except (Away, Unsure):
                         pass
-                with self.b.touch(p.name) as tx:
-                    out, which = g.answer(tx)
-                    if k.log_gets:                          # in the same act: what cannot be logged is not handed out
-                        tx.looked(self._line(p, person, name, True, which, self._asked(body), request))
+                with touch(p.name) as tx:
+                    out, which = answer(tx)
+                    if self.log and touch == self.b.touch:  # in the same act: what cannot be logged is not handed out
+                        self._write(tx, lines(which))
+                if self.log and touch != self.b.touch:      # a question only reads, so its log is an act of its own, before the answer
+                    with self.b.touch(p.name) as tx:
+                        self._write(tx, lines(which))
                 return {**out, 'age_seconds': 0}
             except Raced:
                 continue
             except (Away, Unsure):
-                if k.log_gets:
-                    raise Away('its looks are logged, and the log cannot be written')
-                if g.age_ok is None:
+                if self.log:
+                    raise Away('looks are logged, and the log cannot be written')
+                old = age_ok if age_ok is not None else if_away
+                if old is None:
                     raise Away()
-                with self.b.look(p.name) as (tx, age):
-                    if age > g.age_ok:
+                with look(p.name) as (tx, age):
+                    if age > old:
                         raise Away(f'the copy may be {age:.0f} seconds old')
-                    out = {**g.answer(tx)[0], 'age_seconds': round(age, 1)}
+                    out = {**answer(tx)[0], 'age_seconds': round(age, 1)}
                     if self.hold:
                         out['waiting'] = self.hold.state()['held']
                     return out
         raise Away()
+
+    @staticmethod
+    def _write(tx, lines: list[dict]) -> None:
+        for line in lines:
+            tx.looked(line)
+
+    # ── a question in SQL ─────────────────────────────────────────────────────────────────────────────
+    def ask(self, p: Program, person: str | None, body: Any, request: str | None = None) -> dict:
+        body = _object(body, 'a question', {'sql', 'with', 'at', 'age_ok', 'if_away', 'limit'})
+        age_ok, if_away = ages(body)
+        at = datetime.fromisoformat(time_of(body['at'])) if body.get('at') is not None else None
+        limit = body.get('limit')
+        if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 1):
+            raise Wrong('limit is a whole number, 1 or more')
+        limit = min(limit or self.most, self.most)
+        kinds = self.kinds()
+        q = Question(body.get('sql'), body.get('with'), p.get)
+        named = [kinds[n] for n in sorted(q.names & p.get) if n in kinds]
+        names = {k.name for k in named}
+
+        def lines(which, of=names, given=True):
+            return [self._line(p, person, n, given, [], {'sql': q.plain, **({'at': time_of(at)} if at else {})}, request) for n in sorted(of)]
+
+        def answer(tx):
+            rows, more = tx.ask(named, q, at, limit)
+            if at:
+                for k in named:                             # read after the rows, so a clearing in between is seen
+                    if (c := tx.cleared(k)) and at < c:
+                        raise Wrong(f'{k.name} is kept from {time_of(c)} on; how it stood before that was cleared', 'cleared')
+            return {'rows': rows, 'more': more}, []
+        try:
+            return self._look(p, names, age_ok, if_away, self.b.touch_ask, self.b.look_ask, answer, lines)
+        except Wrong as e:
+            if self.log and names and e.code != 'cleared':  # the database's words may hold a value: a look too
+                with self.b.touch(p.name) as tx:
+                    self._write(tx, lines([]))
+            if not isinstance(e, NotThere):
+                raise
+            # no table of this name: it may be a kind this program does not get
+            other = (q.names & set(kinds)) - p.get
+            if not other:
+                raise
+            if self.log:
+                with self.b.touch(p.name) as tx:
+                    self._write(tx, lines([], other, False))
+            raise Refused(f'{p.name} does not get {", ".join(sorted(other))}')
 
     @staticmethod
     def _asked(body: dict) -> dict:
@@ -331,11 +423,13 @@ class Khajana:
             return tx.clear_saved(before)
 
     def health(self) -> dict:
-        h = {'version': __version__, **self.b.health()}
+        h = {'version': __version__, 'log': 'on' if self.log else 'off', **self.b.health()}
         another = None
         if h['database'] == 'reached' and not self._known:
             try:
                 self.kinds()
+            except Unsaid as e:
+                another = str(e)
             except Others as e:
                 another = f'the database is not this copy\'s: {e}'
             except Away:

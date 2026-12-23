@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Khajana: save and get</title>
-<meta name="description" content="An open-source service that keeps an application's data: one save, one get, every change remembered. An alpha, under Apache 2.0.">
+<title>Khajana: say what is true, ask in SQL</title>
+<meta name="description" content="An open-source service that keeps an application's data: one save, one get, questions in SQL, every change remembered. An alpha, under Apache 2.0.">
 <style>
 :root{color-scheme:light dark;--bg:light-dark(#fff,#1b0f0e);--ink:light-dark(#241312,#f6ebe8);--soft:light-dark(#6a4f4c,#c9b0ab);
 --door:light-dark(#8e2b20,#7a241b);--on:#fff;--tint:light-dark(#f9ecea,#2b1816);--line:light-dark(#e3c9c5,#4d2f2b);--brass:light-dark(#8a6210,#e2b75a);--link:light-dark(#8e2b20,#f0a99f)}
@@ -55,9 +55,9 @@ footer p{margin:0 0 6px}
 <header class="band door"><div class="in top">
 <div>
 <h1>Save this. Get that. Every change is kept.</h1>
-<p>Khajana keeps an application's data for it. The application sends what it wants kept and asks for what it wants back, over HTTP. The tables, the history, the retries
-and the outages are khajana's work.</p>
-<p>The name (ख़ज़ाना) is Hindi for a treasury. It is open source, and it is an alpha: version 0.1.0.</p>
+<p>Good ideas about keeping data are well known, and every application builds them again. Khajana builds them once. A library such as SQLAlchemy hides the SQL; khajana wraps it,
+and makes the storage decisions too. The application says what is true, over HTTP, and is left with its own business.</p>
+<p>The name (ख़ज़ाना) is Hindi for a treasury. It is open source, and it is an alpha: version 0.2.0.</p>
 <a class="go" href="#try">Try it in a minute</a><a href="https://github.com/ploutos-services/khajana">Read the code</a>
 </div>
 <div class="box">
@@ -78,18 +78,20 @@ and the outages are khajana's work.</p>
 <h2>What an application gets</h2>
 <div class="what">
 <div><h3>One save and one get</h3><p>The same for every application, in any language that speaks HTTP and JSON. Describe a kind of thing once, in one request. There are no tables to design and no ORM.</p></div>
-<div><h3>Every change is kept</h3><p>With who saved it and when. Ask for a thing as it is, as it stood at any moment, or with its whole history. Clear old history when you choose to.</p></div>
+<div><h3>Questions in SQL</h3><p>Each kind of thing is a table of what is true now. Totals, joins and the rest are PostgreSQL's own.</p></div>
+<div><h3>Immutable</h3><p>Nothing is overwritten. A change is added, and the old value stays, with who saved it and when. Ask for a thing as it is, as it stood at any moment, or with its whole history. Clear old history when you choose to.</p></div>
 <div><h3>Nobody writes over somebody else</h3><p>What you get comes with a mark. If the thing changed since, your save is refused and you are shown what is there now.</p></div>
-<div><h3>Safe to send again</h3><p>If the answer to a save was lost, send the same save with the same id. The first answer comes back, and nothing is saved twice.</p></div>
-<div><h3>Together, or not at all</h3><p>Many things in one save. Or a whole list: say "these are all there are", and what you did not name is removed.</p></div>
+<div><h3>Idempotent</h3><p>A save with an id can be sent twice, and counts once: the first answer comes back. A thing that never changes, such as a reading, needs no id.</p></div>
+<div><h3>Together, or not at all</h3><p>Many things in one save, or each on its own. Or a whole list: say "these are all there are", and what you did not name is removed.</p></div>
 <div><h3>Readings survive an outage</h3><p>Readings, events and other things that never change are accepted while the database is away, kept on disk, and delivered in order when it is back.</p></div>
-<div><h3>Who looked</h3><p>Mark a kind of thing as watched, and every request for it is logged: who asked, when, for which one, and whether it was given or refused.</p></div>
-<div><h3>A fence the database enforces</h3><p>Each program has a key and the kinds you give it. PostgreSQL itself refuses the rest, through <a href="https://github.com/ploutos-services/ghera">ghera</a>.</p></div>
+<div><h3>Who looked</h3><p>Turn the log on, and every look at the database is logged: who asked, when, for what, and whether it was given or refused.</p></div>
+<div><h3>Made for a global layout</h3><p>The application knows one address, khajana's. Behind it khajana has one database to write to and, if you like, a copy to read from. Where those are can change, and the application stays the same.</p></div>
+<div><h3>Authentication and authorization</h3><p>Each program proves itself with its key. One list says what it may save and get, and PostgreSQL enforces it, through <a href="https://github.com/ploutos-services/ghera">ghera</a>.</p></div>
 </div></div></section>
 
 <section class="band tint" id="try"><div class="in">
 <h2>Try it</h2>
-<p>With Docker. It starts khajana and a throwaway database, walks through saving, getting, a refused save and the history, and prints every answer.</p>
+<p>With Docker. It starts khajana and a throwaway database, walks through saving, getting, a refused save, the history and a question in SQL, and prints every answer.</p>
 <pre>git clone https://github.com/ploutos-services/khajana
 cd khajana
 docker compose up -d --build --wait
@@ -107,15 +109,17 @@ docker compose down -v</pre>
  "which": {"id": "porch"},
  "at": "2026-12-23T14:00:00Z"}</pre></div>
 </div>
+<h3>Ask</h3><pre>POST /v1/ask
+{"sql": "select room, sum(watts) as watts from lamp group by room"}</pre>
 <p>Everything else is in the <a href="https://github.com/ploutos-services/khajana#readme">README</a>.</p>
 </div></section>
 
 <section class="band" id="not"><div class="in two">
-<div><h2>What it does not do yet</h2>
+<div><h2>What it does not do</h2>
 <ul class="plain">
-<li>A get asks for one kind of thing. There are no joins, sums or averages.</li>
+<li>Khajana serves programs only. Whom a program shows its data to is outside khajana.</li>
 <li>There are no pages for people, only the API.</li>
-<li>PostgreSQL is the only database underneath.</li>
+<li>PostgreSQL is the only database underneath, and a question in SQL is PostgreSQL's SQL.</li>
 <li>All saves go to one database. A read copy may answer a get that accepts an older answer.</li>
 </ul></div>
 <div><h2>What alpha means here</h2>
