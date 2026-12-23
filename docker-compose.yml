@@ -1,0 +1,47 @@
+# A khajana to try, with a throwaway PostgreSQL. Not a production setting: the key is public and the database asks no password.
+#
+#   docker compose up -d --build --wait     then     python3 demo/try.py     and at the end     docker compose down -v
+#
+# If 8080 is taken: KHAJANA_PORT=9000 docker compose up …, and python3 demo/try.py http://127.0.0.1:9000
+name: khajana-demo
+
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_HOST_AUTH_METHOD: trust
+    volumes:
+      - ./demo/database.sql:/docker-entrypoint-initdb.d/database.sql:ro
+    healthcheck:                                # over TCP: the first start answers on its socket before the database is made
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "khajana", "-d", "khajana"]
+      interval: 1s
+      retries: 60
+
+  prepare:
+    build: .
+    entrypoint: ["sh", "-c", "python /demo/programs.py > /var/lib/khajana/programs.json && python -m khajana prepare"]
+    environment: &settings
+      KHAJANA_DATABASE: postgresql://khajana@db/khajana
+      KHAJANA_PROGRAMS: /var/lib/khajana/programs.json
+      KHAJANA_BIND: 0.0.0.0:8080
+      KHAJANA_HOLD: /var/lib/khajana
+    volumes: &files
+      - ./demo:/demo:ro
+      - held:/var/lib/khajana
+    depends_on:
+      db: { condition: service_healthy }
+
+  khajana:
+    build: .
+    environment: *settings
+    volumes: *files
+    ports: ["127.0.0.1:${KHAJANA_PORT:-8080}:8080"]
+    depends_on:
+      prepare: { condition: service_completed_successfully }
+    healthcheck:
+      test: ["CMD", "python", "-m", "khajana", "health"]
+      interval: 2s
+      retries: 30
+
+volumes:
+  held:

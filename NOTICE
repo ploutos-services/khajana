@@ -1,0 +1,8 @@
+khajana
+Copyright 2026 Ploutos Services LLC
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+It runs on, and does not include, these third-party works, each under its own license, installed by requirements.txt:
+SQLAlchemy, alembic (MIT), psycopg2-binary (LGPL-3.0 with exceptions; it bundles libpq, PostgreSQL License), simplejson (MIT),
+starlette and uvicorn (BSD-3-Clause), and ghera (Apache-2.0). The demo uses the container images python and postgres.

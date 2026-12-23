@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Khajana: save and get</title>
+<meta name="description" content="An open-source service that keeps an application's data: one save, one get, every change remembered. An alpha, under Apache 2.0.">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#1b0f0e);--ink:light-dark(#241312,#f6ebe8);--soft:light-dark(#6a4f4c,#c9b0ab);
+--door:light-dark(#8e2b20,#7a241b);--on:#fff;--tint:light-dark(#f9ecea,#2b1816);--line:light-dark(#e3c9c5,#4d2f2b);--brass:light-dark(#8a6210,#e2b75a);--link:light-dark(#8e2b20,#f0a99f)}
+*{box-sizing:border-box;min-width:0}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.6 "Segoe UI",system-ui,-apple-system,Roboto,"Helvetica Neue",Arial,sans-serif;overflow-x:clip}
+a{color:var(--link);text-underline-offset:3px}
+:focus-visible{outline:3px solid var(--brass);outline-offset:3px}
+.band{padding:clamp(32px,5vw,72px) max(5vw,16px)}
+.in{max-width:1120px;margin:auto}
+.door{background:var(--door);color:var(--on)}
+.door a{color:var(--on)}
+nav{display:flex;flex-wrap:wrap;gap:6px 24px;align-items:baseline;padding:16px max(5vw,16px);background:var(--door)}
+nav a{color:#fff;text-decoration:none;padding:8px 0}
+nav a:hover{text-decoration:underline}
+nav b{color:#fff;font-size:20px;margin-right:auto}
+.top{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.1fr);gap:clamp(28px,5vw,64px);align-items:center;padding-top:clamp(20px,3vw,40px)}
+h1{font-size:clamp(36px,5.4vw,56px);line-height:1.05;margin:0 0 18px;font-weight:750;letter-spacing:-.02em}
+h2{font-size:clamp(26px,3.4vw,36px);line-height:1.15;margin:0 0 20px;letter-spacing:-.01em}
+h3{font-size:19px;line-height:1.3;margin:0 0 6px}
+p{margin:0 0 14px;max-width:66ch}
+.go{display:inline-block;background:#fff;color:#8e2b20!important;font-weight:650;text-decoration:none;padding:12px 20px;border-radius:6px;margin:8px 14px 0 0}
+.go:hover{background:#fbe6e2}
+.box{background:var(--bg);color:var(--ink);border-radius:10px;padding:22px;box-shadow:0 18px 0 -8px rgb(0 0 0/.22)}
+.box label{font-weight:650;display:block}
+input[type=range]{width:100%;height:44px;accent-color:#8e2b20;margin:0}
+.now{font-size:24px;line-height:1.3;font-weight:650;margin:2px 0 14px;min-height:2.6em}
+.rows{list-style:none;margin:0;padding:0;font-size:15px}
+.rows li{display:grid;grid-template-columns:3.6em minmax(0,1fr) auto;gap:10px;padding:9px 10px;border-top:1px solid var(--line)}
+.rows li.on{background:var(--tint);font-weight:650}
+.rows li.later{opacity:.45}
+.rows span:last-child{color:var(--soft);font-weight:400}
+.what{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:30px clamp(28px,5vw,64px)}
+.what p{margin:0;color:var(--soft)}
+.tint{background:var(--tint)}
+pre{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:16px;overflow-x:auto;font:14px/1.6 ui-monospace,Menlo,Consolas,monospace;margin:0 0 16px}
+.two{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:clamp(24px,4vw,56px)}
+ul.plain{margin:0;padding-left:1.1em}ul.plain li{margin:0 0 8px}
+footer{font-size:15px}
+footer p{margin:0 0 6px}
+@media(max-width:820px){.top,.two,.what{grid-template-columns:minmax(0,1fr)}}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+</style>
+</head>
+<body>
+<nav aria-label="This page"><b>khajana</b><a href="#gives">What it gives</a><a href="#try">Try it</a><a href="#not">What it does not do</a><a href="https://github.com/ploutos-services/khajana">GitHub</a></nav>
+
+<header class="band door"><div class="in top">
+<div>
+<h1>Save this. Get that. Every change is kept.</h1>
+<p>Khajana keeps an application's data for it. The application sends what it wants kept and asks for what it wants back, over HTTP. The tables, the history, the retries
+and the outages are khajana's work.</p>
+<p>The name (ख़ज़ाना) is Hindi for a treasury. It is open source, and it is an alpha: version 0.1.0.</p>
+<a class="go" href="#try">Try it in a minute</a><a href="https://github.com/ploutos-services/khajana">Read the code</a>
+</div>
+<div class="box">
+<label for="when">Ask for the lamp as it stood at <output id="clock" for="when">18:00</output></label>
+<input id="when" type="range" min="8" max="20" step="1" value="18">
+<div class="now" id="now" aria-live="polite">In the hall, 6 watts</div>
+<ol class="rows" id="rows">
+<li><span>09:00</span><span>saved: porch, 9 watts</span><span>by home</span></li>
+<li><span>13:00</span><span>room is now hall</span><span>by home</span></li>
+<li class="on"><span>17:00</span><span>watts is now 6</span><span>by office</span></li>
+<li class="later"><span>19:00</span><span>removed</span><span>by office</span></li>
+</ol>
+</div>
+</div></header>
+
+<main>
+<section class="band" id="gives"><div class="in">
+<h2>What an application gets</h2>
+<div class="what">
+<div><h3>One save and one get</h3><p>The same for every application, in any language that speaks HTTP and JSON. Describe a kind of thing once, in one request. There are no tables to design and no ORM.</p></div>
+<div><h3>Every change is kept</h3><p>With who saved it and when. Ask for a thing as it is, as it stood at any moment, or with its whole history. Clear old history when you choose to.</p></div>
+<div><h3>Nobody writes over somebody else</h3><p>What you get comes with a mark. If the thing changed since, your save is refused and you are shown what is there now.</p></div>
+<div><h3>Safe to send again</h3><p>If the answer to a save was lost, send the same save with the same id. The first answer comes back, and nothing is saved twice.</p></div>
+<div><h3>Together, or not at all</h3><p>Many things in one save. Or a whole list: say "these are all there are", and what you did not name is removed.</p></div>
+<div><h3>Readings survive an outage</h3><p>Readings, events and other things that never change are accepted while the database is away, kept on disk, and delivered in order when it is back.</p></div>
+<div><h3>Who looked</h3><p>Mark a kind of thing as watched, and every request for it is logged: who asked, when, for which one, and whether it was given or refused.</p></div>
+<div><h3>A fence the database enforces</h3><p>Each program has a key and the kinds you give it. PostgreSQL itself refuses the rest, through <a href="https://github.com/ploutos-services/ghera">ghera</a>.</p></div>
+</div></div></section>
+
+<section class="band tint" id="try"><div class="in">
+<h2>Try it</h2>
+<p>With Docker. It starts khajana and a throwaway database, walks through saving, getting, a refused save and the history, and prints every answer.</p>
+<pre>git clone https://github.com/ploutos-services/khajana
+cd khajana
+docker compose up -d --build --wait
+python3 demo/try.py
+docker compose down -v</pre>
+<div class="two">
+<div><h3>Save</h3><pre>POST /v1/save
+{"things": [{
+  "kind": "lamp",
+  "thing": {"id": "porch",
+            "room": "hall"},
+  "mark": "1"}]}</pre></div>
+<div><h3>Get</h3><pre>POST /v1/get
+{"kind": "lamp",
+ "which": {"id": "porch"},
+ "at": "2026-12-23T14:00:00Z"}</pre></div>
+</div>
+<p>Everything else is in the <a href="https://github.com/ploutos-services/khajana#readme">README</a>.</p>
+</div></section>
+
+<section class="band" id="not"><div class="in two">
+<div><h2>What it does not do yet</h2>
+<ul class="plain">
+<li>A get asks for one kind of thing. There are no joins, sums or averages.</li>
+<li>There are no pages for people, only the API.</li>
+<li>PostgreSQL is the only database underneath.</li>
+<li>All saves go to one database. A read copy may answer a get that accepts an older answer.</li>
+</ul></div>
+<div><h2>What alpha means here</h2>
+<p>Every promise on this page has a test. The tests run on a real PostgreSQL, which they stop and cut off on purpose.</p>
+<p>It has not yet carried a production application, and the API may still change. Try it, and tell us what is wrong on <a href="https://github.com/ploutos-services/khajana/issues">GitHub</a>.</p></div>
+</div></section>
+</main>
+
+<footer class="band door"><div class="in">
+<p>By Umesh Mittal. Copyright 2026 Ploutos Services LLC. Apache License 2.0.</p>
+<p>Also open source: <a href="https://github.com/ploutos-services">the other parts</a>.</p>
+</div></footer>
+<script>
+{
+const said = [[9,'On the porch, 9 watts'],[13,'In the hall, 9 watts'],[17,'In the hall, 6 watts'],[19,'Removed. Its history stays']];
+const when = document.getElementById('when'), rows = [...document.querySelectorAll('#rows li')];
+const show = () => {
+  const h = +when.value, clock = String(h).padStart(2,'0') + ':00', i = said.findLastIndex(s => s[0] <= h);
+  document.getElementById('clock').textContent = clock;
+  when.setAttribute('aria-valuetext', clock);
+  document.getElementById('now').textContent = i < 0 ? 'Nothing: it was not saved yet' : said[i][1];
+  rows.forEach((r, n) => { r.classList.toggle('on', n === i); r.classList.toggle('later', n > i); });
+};
+when.addEventListener('input', show);
+show();
+}
+</script>
+</body>
+</html>

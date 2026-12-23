@@ -1,0 +1,7 @@
+SQLAlchemy==2.0.57
+alembic==1.20.1
+psycopg2-binary==2.9.12
+simplejson==3.20.2
+starlette==1.10.0
+uvicorn==0.51.0
+ghera @ https://github.com/ploutos-services/ghera/archive/68b2923cb0f743a55c1819282fc1e7139a75439b.tar.gz
