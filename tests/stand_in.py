@@ -122,6 +122,9 @@ class Tx:
     def kinds(self):
         return dict(self.d['kinds'])
 
+    def stamp(self):
+        return dumps({n: k.said() for n, k in self.d['kinds'].items()})
+
     def describe(self, k, program):
         self.d['kinds'][k.name] = k
 

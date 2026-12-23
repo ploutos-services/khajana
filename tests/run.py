@@ -645,6 +645,49 @@ def large(c, prog, a):
         print(f'  700,000 readings, {what}: {t:.2f} s', flush=True)
 
 
+def two(c, prog, a):
+    """Two khajanas before one database, as in two places: what one is told the other knows, and each holds its own in an outage."""
+    os.makedirs(f'{prog.tmp}/second')
+    other = Program(f'{prog.tmp}/second', c)
+    b = other.start()
+    try:
+        note = {'identity': ['id'], 'fields': {'id': 'text', 'a': 'text'}}
+        a.ask('PUT', '/v1/kinds/note', note)
+        check('two: a kind described to one, saved through the other', b.save(T('note', id='1', a='x'))[0] == 200)
+        a.ask('PUT', '/v1/kinds/note', {**note, 'fields': {**note['fields'], 'b': 'text'}})
+        s, r = b.save(T('note', '1', id='1', b='new'))
+        check('two: a field described to one is taken by the other at once', s == 200 and r['added'] == 1, r)
+        for x, y, f in ((a, b, 'c'), (b, a, 'd'), (a, b, 'e')):
+            note['fields'] |= {'b': 'text', f: 'text'}
+            x.ask('PUT', '/v1/kinds/note', note)
+            check('two: … a get has it, though empty', f in (y.one('note', id='1')[0] or {}), y.one('note', id='1'))
+        a.ask('PUT', '/v1/kinds/note', {**note, 'fields': {**note['fields'], 'f': 'text'}})
+        check('two: … a question has it', b.ask('POST', '/v1/ask', {'sql': 'select f from note'})[1].get('rows') == [{'f': None}])
+        a.ask('PUT', '/v1/kinds/note', {**note, 'fields': {**note['fields'], 'f': 'text', 'g': 'number'}})
+        s, r = b.save(T('note', id='2', g=1), T('note', id='3', h=1), each=True)
+        check('two: … also with each, where what is truly wrong stays wrong', s == 200 and r['added'] == 1 and [w['place'] for w in r['refused']] == [1], r)
+        a.save(T('note', id='n', g=0))
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            def add(i):
+                for _ in range(200):
+                    d, m = (a, b)[i % 2].one('note', id='n')
+                    s, r = (a, b)[i % 2].save(T('note', m, id='n', g=d['g'] + 1))
+                    if s == 200 and not r['things'][0].get('already'):
+                        return True
+            check('two: changes of one thing through both, none lost', all(pool.map(add, range(40))) and b.one('note', id='n')[0]['g'] == 40, b.one('note', id='n'))
+        s, r = a.save(T('note', id='once'), id='same')
+        check('two: a save sent again through the other counts once', b.save(T('note', id='once'), id='same') == (s, r), r)
+        rd = lambda n, v: T('reading', sensor='two', at=f'2026-06-01T00:0{n}:00Z', value=v)      # noqa: E731
+        c.stop('writer')
+        check('two: both hold in an outage', all(x.save(rd(n, n), who='sensors')[1].get('held') for n, x in ((1, a), (2, b), (3, a), (4, b))))
+        c.start('writer', c.w)
+        want = [1, 2, 3, 4]
+        wait('two: back, all of it is there for both', lambda: all([t['thing']['value'] for t in x.get('reading', where=[['sensor', '=', 'two']], order=['at'])[1].get('things', [])] == want for x in (a, b)))
+        wait('two: both are well', lambda: a.ask('GET', '/v1/health')[0] == b.ask('GET', '/v1/health')[0] == 200)
+    finally:
+        other.kill()
+
+
 def held_each(c, prog, a):
     """each while the database is away."""
     rd = lambda n, v: T('reading', sensor='h', at=f'2026-06-01T00:0{n}:00Z', value=v)      # noqa: E731
@@ -1079,6 +1122,11 @@ def _large(c, prog, a):
     large(c, prog, a)
 
 
+def _two(c, prog, a):
+    describe(a)
+    two(c, prog, a)
+
+
 def _helper(c, prog, a):
     describe(a)
     held_each(c, prog, a)
@@ -1230,6 +1278,9 @@ def on_paper():
             man = json.load(f)
         check('the manifest names every setting the code reads, and no other', read == {x['key'] for x in man['requires']},
               read ^ {x['key'] for x in man['requires']})
+        from khajana.actuator import OPTIONAL
+        spare = {x['key'] for x in man['requires'] if not x['required_by']}
+        check('what the manifest needs of nobody is optional for the monitoring too', OPTIONAL == spare, OPTIONAL ^ spare)
         from khajana.app import application
         from khajana.service import Khajana, programs
         from stand_in import StandIn
@@ -1253,7 +1304,8 @@ def takes(revision):
 
 
 PARTS = {'paper': on_paper, 'server': lambda: on_postgres(_server), 'stand-in': on_stand_in, 'meaning': lambda: on_postgres(_meaning, KHAJANA_LOG='on'), 'outage': lambda: on_postgres(_outage),
-         'hard': lambda: on_postgres(_hard, 2), 'asking': lambda: on_postgres(_asking), 'large': lambda: on_postgres(_large), 'helper': lambda: on_postgres(_helper)}
+         'hard': lambda: on_postgres(_hard, 2), 'asking': lambda: on_postgres(_asking), 'large': lambda: on_postgres(_large), 'helper': lambda: on_postgres(_helper),
+         'two': lambda: on_postgres(_two)}
 
 
 def main():

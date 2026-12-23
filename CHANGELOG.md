@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.1
+
+- Several khajanas may stand before one database, one in each place. What is described to one, the others know at once.
+
 ## 0.2.0
 
 - Ask in SQL: `POST /v1/ask`. Each kind is a table of what is true now, or was at a time.

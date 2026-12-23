@@ -252,6 +252,10 @@ class _Tx:
     def kinds(self) -> dict[str, Kind]:
         return {r.name: describe(r.name, r.said, stored=True) for r in self.c.execute(select(KINDS))}
 
+    def stamp(self) -> str:
+        return self.c.scalar(text("SELECT coalesce(md5(string_agg(name || ' ' || extract(epoch FROM described), ',' ORDER BY name)), '') "
+                                  'FROM khajana_kind'))
+
     def describe(self, kind: Kind, program: str) -> None:
         self.c.execute(text("SELECT pg_advisory_xact_lock(hashtextextended('khajana describe', 0))"))
         q = pg_insert(KINDS).values(name=kind.name, said=kind.said(), program=program)

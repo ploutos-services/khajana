@@ -30,6 +30,10 @@ class Unsaid(Others):
     """Whether looks are logged was said of a kind, by a khajana that kept it there, and is not said by the settings."""
 
 
+class Stale(Exception):
+    """Another khajana on this database described something since this one read the descriptions."""
+
+
 class Program:
     def __init__(self, name: str, said: dict):
         _object(said, f'program {name}', {'key_sha256', 'save', 'get', 'describe', 'looked'})
@@ -73,6 +77,7 @@ class Khajana:
         self.about = about or {}                            # which copy this is, said in its health
         self._kinds: dict[str, Kind] = {}
         self._known = False
+        self._stamp: str | None = None                      # of the descriptions as they were read
         self._not_open: dict[str, set[str]] = {}            # kinds whose fence is not yet as the settings say, and who passes it
         self._try_at, self._try_after = 0.0, 1.0
         self._kinds_lock = threading.Lock()
@@ -105,11 +110,11 @@ class Khajana:
             if first and self.about.get('name') and (whose := self.b.whose()) not in (None, self.about['name']):
                 raise Others(f'it is that of the copy {whose!r}')
             with self.b.touch('') as tx:
-                kinds = tx.kinds()
+                stamp, kinds = tx.stamp(), tx.kinds()       # the stamp first: what is described in between makes it an old one
             self._log_is_said(kinds)
             if first:                                       # a program the settings name since the last start sees its kinds
                 self._not_open = self.b.refence()
-            self._kinds, self._known = kinds, True
+            self._kinds, self._known, self._stamp = kinds, True, stamp
         if self.hold:                                       # not under the lock above: deliver() holds the hold's
             self.hold.remember({n: k.said() for n, k in kinds.items()})
 
@@ -124,11 +129,39 @@ class Khajana:
                     raise Away()
         return self._kinds
 
+    def _fresh(self, tx) -> None:
+        if tx.stamp() != self._stamp:
+            raise Stale()
+
+    def _again(self, act):
+        """Done by the descriptions as they are now, whichever khajana on this database they were given to."""
+        for _ in range(5):
+            try:
+                return act()
+            except Stale:
+                self.learn()
+            except Wrong:                                   # perhaps only by what this one had read
+                try:
+                    with self.b.touch('') as tx:
+                        self._fresh(tx)
+                except Stale:
+                    self.learn()
+                    continue
+                except (Away, Unsure, Raced):
+                    pass
+                raise
+        raise Away('its kinds are being described')
+
     def tend(self) -> int:
         """What khajana does by itself, every few seconds: the kinds read, what waits delivered, the fences put right."""
         self.kinds()
         try:
-            return self.deliver()
+            with self.b.touch('') as tx:
+                self._fresh(tx)
+        except Stale:
+            self.learn()
+        try:
+            return self._again(self.deliver)
         finally:
             if self._not_open and time.monotonic() >= self._try_at:
                 self._not_open = self.b.refence()
@@ -166,6 +199,9 @@ class Khajana:
 
     # ── save ──────────────────────────────────────────────────────────────────────────────────────────
     def save(self, p: Program, person: str | None, body: Any, request: str | None = None) -> dict:
+        return self._again(lambda: self._save(p, person, body, request))
+
+    def _save(self, p: Program, person: str | None, body: Any, request: str | None) -> dict:
         names = self._names(body)
         each = isinstance(body, dict) and body.get('each') is True      # then a kind it may not save refuses that thing alone
         for n in sorted(names):
@@ -198,6 +234,7 @@ class Khajana:
         for _ in range(20):
             try:
                 with self.b.touch(program, s.share, s.alone) as tx:
+                    self._fresh(tx)
                     return s.keep(tx, program, person, accepted)
             except Raced:
                 continue
@@ -272,7 +309,7 @@ class Khajana:
                     self.hold.done(held, e.why)
                 except Unsure:
                     raise Away()
-                except Away:
+                except (Away, Stale):
                     raise
                 except Exception:                           # one save that cannot be kept does not stop the others
                     log.exception('a held save of %s cannot be kept', held['program'])
@@ -286,6 +323,9 @@ class Khajana:
                 'asked': asked, 'request': request}
 
     def get(self, p: Program, person: str | None, body: Any, request: str | None = None) -> dict:
+        return self._again(lambda: self._get(p, person, body, request))
+
+    def _get(self, p: Program, person: str | None, body: Any, request: str | None) -> dict:
         name = body.get('kind') if isinstance(body, dict) else None
         kinds = self.kinds()
         if isinstance(name, str) and name not in kinds:
@@ -315,6 +355,7 @@ class Khajana:
                     except (Away, Unsure):
                         pass
                 with touch(p.name) as tx:
+                    self._fresh(tx)
                     out, which = answer(tx)
                     if self.log and touch == self.b.touch:  # in the same act: what cannot be logged is not handed out
                         self._write(tx, lines(which))
@@ -346,6 +387,9 @@ class Khajana:
 
     # ── a question in SQL ─────────────────────────────────────────────────────────────────────────────
     def ask(self, p: Program, person: str | None, body: Any, request: str | None = None) -> dict:
+        return self._again(lambda: self._answer(p, person, body, request))
+
+    def _answer(self, p: Program, person: str | None, body: Any, request: str | None) -> dict:
         body = _object(body, 'a question', {'sql', 'with', 'at', 'age_ok', 'if_away', 'limit'})
         age_ok, if_away = ages(body)
         at = datetime.fromisoformat(time_of(body['at'])) if body.get('at') is not None else None
@@ -373,6 +417,7 @@ class Khajana:
         except Wrong as e:
             if self.log and names and e.code != 'cleared':  # the database's words may hold a value: a look too
                 with self.b.touch(p.name) as tx:
+                    self._fresh(tx)                         # else it is asked again, and logged then
                     self._write(tx, lines([]))
             if not isinstance(e, NotThere):
                 raise
@@ -410,7 +455,7 @@ class Khajana:
         k = self.kinds(kind).get(kind)
         if not k or not k.clear:
             raise Wrong(f'{kind} is not a kind whose history is cleared')
-        self.deliver()
+        self._again(self.deliver)
         with self.b.touch('*', alone=(kind,)) as tx:
             return tx.clear(k, before)
 

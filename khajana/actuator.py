@@ -6,7 +6,8 @@ import json
 import os
 
 MANIFEST = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'service.json')
-OPTIONAL = {'KHAJANA_COPY', 'KHAJANA_HOLD', 'KHAJANA_KEEP', 'KHAJANA_ADDRESS', 'KHAJANA_HELD_RED', 'KHAJANA_MOST'}
+OPTIONAL = {'KHAJANA_COPY', 'KHAJANA_HOLD', 'KHAJANA_KEEP', 'KHAJANA_ADDRESS', 'KHAJANA_HELD_RED', 'KHAJANA_MOST',
+            'KHAJANA_LOG'}
 
 
 def needs() -> list[dict]:

@@ -5,7 +5,7 @@ A library such as SQLAlchemy hides the SQL; khajana wraps it, and makes the stor
 
 By Umesh Mittal. Copyright Ploutos Services LLC, under the Apache License 2.0.
 
-**This is an alpha, 0.2.0.** Every promise below has a test that runs on a real PostgreSQL. It has not yet carried a production
+**This is an alpha, 0.2.1.** Every promise below has a test that runs on a real PostgreSQL. It has not yet carried a production
 application, and the API may still change.
 
 ## What an application gets
@@ -154,7 +154,11 @@ Each program that calls has a name and a key, in the file `KHAJANA_PROGRAMS`, wh
 
     {"programs": {"office": {"key_sha256": "…", "save": ["device"], "get": ["device"], "describe": ["device"], "looked": false}}}
 
-After a change to that file, restart khajana. `GET /v1/health` needs no key: the version, the database, the copy and how far behind it is, how many saves wait and how long.
+After a change to that file, restart khajana.
+
+Several khajanas may stand before one database, one in each place that needs it: they share everything but the saves each holds in an outage. Give them the same programs file and the same `KHAJANA_LOG`.
+
+`GET /v1/health` needs no key: the version, the database, the copy and how far behind it is, how many saves wait and how long.
 
 `python -m khajana check` proves a running khajana through its own door: it needs a program `check` that may save, get and describe the kind `khajana_check`, and its key in `KHAJANA_CHECK_KEY`.
 
