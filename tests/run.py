@@ -8,11 +8,13 @@ folder, stopped and started here. Touches no store and no service of this box. E
 """
 import concurrent.futures
 import contextlib
+import fcntl
 import glob
 import hashlib
 import http.client
 import json
 import os
+import random
 import re
 import secrets
 import shutil
@@ -39,10 +41,29 @@ def check(what, ok, got=''):
         print(f'  FAIL {what}: {str(got)[:500]}', flush=True)
 
 
+_ports, _taken = None, set()
+
+
 def port():
-    with socket.socket() as s:
-        s.bind(('127.0.0.1', 0))
-        return s.getsockname()[1]
+    """One that nothing takes before it is used, which may be seconds later: it is below those the system gives to connections, and
+    kept by a lock, until this process ends, from every other part and every other run of these tests."""
+    global _ports
+    if _ports is None:
+        _ports = open(f'{tempfile.gettempdir()}/khajana-test-ports-{os.getuid()}', 'w')
+    with open('/proc/sys/net/ipv4/ip_local_port_range') as f:
+        most = int(f.read().split()[0])
+    while True:
+        p = random.randrange(max(1024, most - 12000), most)
+        if p in _taken:
+            continue
+        try:
+            fcntl.lockf(_ports, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, p)
+            with socket.socket() as s:
+                s.bind(('127.0.0.1', p))
+        except OSError:
+            continue
+        _taken.add(p)
+        return p
 
 
 KEYS = {n: secrets.token_hex(24) for n in ('office', 'sensors', 'auditor', 'visitor', 'blind', 'check', 'reader')}
@@ -989,7 +1010,11 @@ class Cluster:
     def run(self, tool, *args):
         r = subprocess.run([f'{PG}/{tool}', *args], capture_output=True, text=True)
         if r.returncode:
-            sys.exit(f'{tool}: {r.stderr or r.stdout}')
+            why = ''
+            for log in glob.glob(f'{self.tmp}/*.log') if tool == 'pg_ctl' else ():     # its own words, for the folder goes
+                with open(log, errors='replace') as f:
+                    why += f'\n{os.path.basename(log)}: {f.read()[-600:]}'
+            sys.exit(f'{tool}: {r.stderr or r.stdout}{why}')
         return r.stdout
 
     def start(self, which, p):
