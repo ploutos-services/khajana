@@ -103,7 +103,7 @@ def application(k: Khajana, most_bytes: int = 32 * 2**20, deliver_every: float =
                 try:
                     if n := k.tend():
                         log.warning('delivered %s held save(s)', n)
-                except Away:
+                except (Away, Unsure):                      # the next round does it again
                     pass
                 except Exception:
                     log.exception('delivering failed')

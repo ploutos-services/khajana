@@ -1477,6 +1477,41 @@ def _server(c, prog, a):
     prog.start()
 
 
+def by_itself():
+    """What the log says when what khajana does every few seconds meets, one after another, no database, a commit that was not
+    answered, and a true failure."""
+    import asyncio
+    import logging
+    from khajana.app import application
+    from khajana.bottom import Away, Unsure
+    told, meets, met = [], [Away(), Unsure(), RuntimeError('boom')], threading.Event()
+
+    class Meets:
+        def tend(self):
+            if not meets:
+                met.set()
+                return 0
+            raise meets.pop(0)
+
+    class Told(logging.Handler):
+        def emit(self, r):
+            told.append(str(r.exc_info[1]) if r.exc_info else r.getMessage())
+
+    async def live():
+        app = application(Meets(), deliver_every=.01)
+        async with app.router.lifespan_context(app):
+            await asyncio.to_thread(met.wait, 20)
+    log, h = logging.getLogger('khajana'), Told()
+    log.addHandler(h)
+    log.propagate = False
+    try:
+        asyncio.run(live())
+    finally:
+        log.removeHandler(h)
+        log.propagate = True
+    return told if met.is_set() else ['it stopped']
+
+
 def on_paper():
     """What can be read without running anything."""
     code = {n: open(n).read() for n in glob.glob(f'{ROOT}/khajana/**/*.py', recursive=True)}
@@ -1494,6 +1529,8 @@ def on_paper():
         from stand_in import StandIn
         served = {(re.sub(':int', '', x.path), m) for x in application(Khajana(StandIn(), programs(json.dumps(PROGRAMS)))).routes for m in x.methods - {'HEAD'}}
         check('the manifest names every address, and no other', served == {(x['path'], m) for x in man['identity']['routes'] for m in x['methods']}, served)
+    noise = by_itself()
+    check('the database going away under what khajana does by itself is not told as a failure', noise == ['boom'], noise)
     help_ = code[f'{ROOT}/khajana/__main__.py'].split('"""')[1]
     check('the help names every setting', all(k in help_ for k in read), [k for k in read if k not in help_])
     from khajana.service import programs as read_programs
