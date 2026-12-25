@@ -4,10 +4,12 @@ from __future__ import annotations
 import hashlib
 import hmac
 import logging
+import sys
 import threading
 import time
 from datetime import datetime, timezone
 from typing import Any, Callable
+from urllib.parse import quote
 
 from . import __version__
 from .bottom import Away, Bottom, NotThere, Others, Raced, Unsure
@@ -17,6 +19,25 @@ from .question import Question
 from .rules import Get, NotSaved, Save, _object, ages, bare
 
 log = logging.getLogger('khajana')
+
+
+PER_LINE, LINE_MOST = 100, 3500                             # keys, and characters, on one line of a look; more make further lines. journalctl's
+                                                            # JSON leaves out a text of more than 4096 bytes, so a longer line would be lost
+_out = threading.Lock()
+
+
+def _print(line: str) -> None:
+    with _out:                                              # whole, whatever the other threads say
+        sys.stdout.write(line + '\n')
+        sys.stdout.flush()
+
+
+def _digest(text: str) -> str:
+    return 'sha256:' + hashlib.sha256(text.encode()).hexdigest()[:32]
+
+
+def _short(word: str) -> str:
+    return word if len(word) <= 200 else _digest(word)
 
 
 class Refused(Exception):
@@ -71,9 +92,10 @@ def _utc() -> datetime:
 class Khajana:
     def __init__(self, bottom: Bottom, progs: dict[str, Program], hold: Hold | None = None, most: int = 10_000,
                  held_red: float = 300, clock: Callable[[], datetime] = _utc, about: dict | None = None,
-                 log_looks: bool | None = None):
+                 log_looks: bool | None = None, log_keys: frozenset[str] = frozenset(), tell: Callable[[str], None] = _print):
         self.b, self.programs, self.hold, self.most, self.held_red, self.clock = bottom, progs, hold, most, held_red, clock
         self.said, self.log = log_looks, bool(log_looks)     # one switch for the database: every look at it is logged, or none
+        self.log_keys, self.tell = log_keys, tell           # kinds whose keys say nothing about anyone; where the lines of looks go
         self.about = about or {}                            # which copy this is, said in its health
         self._kinds: dict[str, Kind] = {}
         self._known = False
@@ -290,9 +312,10 @@ class Khajana:
                     shown.setdefault(w['kind'], []).append(w['which'])
         if shown:
             try:
+                lines = [self._line(p, person, k, True, which, {'after': 'a save that was refused'}, request) for k, which in shown.items()]
                 with self.b.touch(p.name) as tx:
-                    for k, which in shown.items():
-                        tx.looked(self._line(p, person, k, True, which, {'after': 'a save that was refused'}, request))
+                    self._write(tx, lines)
+                self._tell(lines)
             except (Away, Unsure):
                 for w in why:
                     if w['kind'] in shown:
@@ -368,8 +391,10 @@ class Khajana:
         if not isinstance(name, str) or name not in p.get:
             if k and self.log:
                 which = body.get('which')
+                lines = [self._line(p, person, name, False, [which] if isinstance(which, dict) else [], self._asked(body), request)]
                 with self.b.touch(p.name) as tx:
-                    tx.looked(self._line(p, person, name, False, [which] if isinstance(which, dict) else [], self._asked(body), request))
+                    self._write(tx, lines)
+                self._tell(lines)
             raise Refused(f'{p.name} does not get {name}')
         g = Get(body, kinds, self.most)
         return self._look(p, {name}, g.age_ok, g.if_away, self.b.touch, self.b.look, g.answer,
@@ -391,11 +416,13 @@ class Khajana:
                 with touch(p.name) as tx:
                     self._fresh(tx)
                     out, which = answer(tx)
-                    if self.log and touch == self.b.touch:  # in the same act: what cannot be logged is not handed out
-                        self._write(tx, lines(which))
-                if self.log and touch != self.b.touch:      # a question only reads, so its log is an act of its own, before the answer
+                    said = lines(which) if self.log else []
+                    if said and touch == self.b.touch:      # in the same act: what cannot be logged is not handed out
+                        self._write(tx, said)
+                if said and touch != self.b.touch:          # a question only reads, so its log is an act of its own, before the answer
                     with self.b.touch(p.name) as tx:
-                        self._write(tx, lines(which))
+                        self._write(tx, said)
+                self._tell(said, len(out.get('rows', ())))
                 return {**out, 'age_seconds': 0}
             except Raced:
                 continue
@@ -418,6 +445,36 @@ class Khajana:
     def _write(tx, lines: list[dict]) -> None:
         for line in lines:
             tx.looked(line)
+
+    def _tell(self, lines: list[dict], rows: int = 0) -> None:
+        """The same looks as lines of the output, out of the reach of the database's administrator. After the table has them, before the answer goes."""
+        try:
+            for x in lines:
+                ids = [self._id(x, w) for w in x['which']]
+                who, program, request = (_short(quote(v, safe='@+')) for v in (x['person'] or x['program'], x['program'], x['request'] or '-'))
+                head = f"security who={who} act=open tenant=- kind={quote(x['kind'], safe='')} id="
+                tail = f" answer={'given' if x['given'] else 'refused'} program={program} request={request}"
+                room = LINE_MOST - len(head) - len(tail) - len(' whose=? rows=') - 20
+                while True:
+                    n = length = 0
+                    while n < min(len(ids), PER_LINE) and length + len(ids[n]) < room:
+                        length += len(ids[n]) + 1
+                        n += 1
+                    self.tell(f"{head}{','.join(ids[:n]) or '-'} whose=? rows={n or rows}{tail}")
+                    ids = ids[n:]
+                    if not ids:
+                        break
+        except (OSError, ValueError) as e:                  # ValueError: the output is closed
+            log.error('the line of a look cannot be written: %s', type(e).__name__)
+            raise Away('looks are logged, and the log cannot be written') from None
+
+    def _id(self, line: dict, which: dict) -> str:
+        """A key may be a name, and what a refused caller typed may be anything: those are a digest."""
+        if line['given'] and line['kind'] in self.log_keys:
+            key = '/'.join(quote(str(which[f]), safe=':') for f in sorted(which))
+            if len(key) <= 100 and key not in ('', '-') and not key.startswith('sha256:'):      # each of those says something else on the line
+                return key
+        return _digest(dumps(which))
 
     # ── a question in SQL ─────────────────────────────────────────────────────────────────────────────
     def ask(self, p: Program, person: str | None, body: Any, request: str | None = None) -> dict:
@@ -450,9 +507,11 @@ class Khajana:
             return self._look(p, names, age_ok, if_away, self.b.touch_ask, self.b.look_ask, answer, lines)
         except Wrong as e:
             if self.log and names and e.code != 'cleared':  # the database's words may hold a value: a look too
+                said = lines([])
                 with self.b.touch(p.name) as tx:
                     self._fresh(tx)                         # else it is asked again, and logged then
-                    self._write(tx, lines([]))
+                    self._write(tx, said)
+                self._tell(said)
             if not isinstance(e, NotThere):
                 raise
             # no table of this name: it may be a kind this program does not get
@@ -460,8 +519,10 @@ class Khajana:
             if not other:
                 raise
             if self.log:
+                said = lines([], other, False)
                 with self.b.touch(p.name) as tx:
-                    self._write(tx, lines([], other, False))
+                    self._write(tx, said)
+                self._tell(said)
             raise Refused(f'{p.name} does not get {", ".join(sorted(other))}')
 
     @staticmethod

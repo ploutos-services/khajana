@@ -16,6 +16,8 @@ Settings, all from the environment:
     KHAJANA_KEEP       how many days history is kept, by kind, "looks" for the log, and
                        "saves" for the ids of saves: reading=400,looks=2000,saves=30
     KHAJANA_LOG        on: every look at this database is logged; off, or not set: none is
+    KHAJANA_LOG_KEYS   the kinds whose keys say nothing about anyone, client,account: a look's line in the output
+                       holds such a key as it is, and of any other kind a digest of it (optional)
     KHAJANA_BIND       host:port, or unix:/path                          KHAJANA_MOST   things in one answer (10000)
     KHAJANA_ENV        which ground this is                              KHAJANA_NAME   which application's copy this is
     KHAJANA_COMMIT     set by the image
@@ -60,6 +62,10 @@ def log_looks() -> bool | None:
     if v not in (None, 'on', 'off'):
         raise SystemExit(f'KHAJANA_LOG is on or off, and not {v!r}')
     return v and v == 'on'
+
+
+def log_keys() -> frozenset[str]:
+    return frozenset(filter(None, (n.strip() for n in (said('KHAJANA_LOG_KEYS') or '').split(','))))
 
 
 def about() -> dict:
@@ -124,7 +130,8 @@ def serve() -> None:
     try:
         k = Khajana(b, progs, Hold(folder) if folder else None, int(os.environ.get('KHAJANA_MOST', '10000')),
                     float(os.environ.get('KHAJANA_HELD_RED', '300')),
-                    about={**about(), 'since': datetime.now(timezone.utc).isoformat(timespec='seconds')}, log_looks=log_looks())
+                    about={**about(), 'since': datetime.now(timezone.utc).isoformat(timespec='seconds')}, log_looks=log_looks(),
+                    log_keys=log_keys())
     except Unsaid as e:
         raise SystemExit(str(e))
     except Others as e:

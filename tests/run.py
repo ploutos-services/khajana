@@ -7,6 +7,7 @@ First on a stand-in that is no database, then on a PostgreSQL of its own with a 
 folder, stopped and started here. Touches no store and no service of this box. Every name in it is made up.
 """
 import concurrent.futures
+import contextlib
 import glob
 import hashlib
 import http.client
@@ -340,6 +341,79 @@ def looks(a):
           a.ask('POST', '/v1/looked', {'from': iso(middle), 'to': iso(now())}, 'auditor')[1]['looks']))
 
 
+LINE = re.compile(r'security who=([\w.@+%~:-]+) act=open tenant=- kind=(\w+) id=(\S+) whose=\? rows=(\d+) answer=(given|refused) program=(\w+) request=[\w.%~-]+')
+
+
+def lines_of(a, out, since='2000-01-01T00:00:00Z'):
+    """The output holds each look the table holds, no more and no less, by a digest unless the kind's keys may be read."""
+    from urllib.parse import quote
+    found = [LINE.fullmatch(x) for x in out if 'security who=' in x]
+    check('every line of a look is whole', found and all(found), [x for x in out if 'security who=' in x and not LINE.fullmatch(x)][:2])
+    told = {}
+    for m in filter(None, found):
+        ids = m[3].split(',')
+        check('a line tells of at most 100, and says how many', len(ids) <= 100 and (ids == ['-'] or len(ids) == int(m[4])), m[0][:200])
+        check('a line is short enough for journalctl to give it as JSON', len(m[0].encode()) <= 3500, len(m[0]))
+        told.setdefault((m[1], m[2], m[5], m[6]), []).extend(ids)
+    kept = {}
+    for x in a.ask('POST', '/v1/looked', {'from': since, 'to': iso(now())}, 'auditor')[1]['looks']:
+        plain = x['given'] and x['kind'] == 'device'
+        ids = [quote(w['id'], safe=':') if plain else 'sha256:' + hashlib.sha256(json.dumps(w, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode())
+               .hexdigest()[:32] for w in x['which']]
+        kept.setdefault((quote(x['person'] or x['program'], safe='@+'), x['kind'], 'given' if x['given'] else 'refused', x['program']), []).extend(ids or ['-'])
+    check('the lines are the looks the table holds', {k: sorted(v) for k, v in told.items()} == {k: sorted(v) for k, v in kept.items()},
+          (len(found), [k for k in set(told) | set(kept) if sorted(told.get(k, ['?'])) != sorted(kept.get(k, ['?']))][:3]))
+    check('… and hold no name', not any(w in x for x in out for w in ('Made Up', 'Hidden', 'Secret')))
+
+
+def hard_lines(a, k, out):
+    """What a caller sends cannot make a line, or break one; a line that cannot be written holds the answer back."""
+    a.save(*[T('device', id=f'row {n},{n}', name='x') for n in range(250)])
+    at = len(out)
+    s, r = a.get('device', where=[['id', 'contains', 'row ']], person='x act=open kind=forged')
+    check('250 things are three lines', s == 200 and len(r['things']) == 250 and [LINE.fullmatch(x)[4] for x in out[at:]] == ['100', '100', '50'], out[at:][:1])
+    check('a person cannot add a word', all(x.startswith('security who=x%20act%3Dopen%20kind%3Dforged act=open tenant=- kind=device ') for x in out[at:]), out[at:][:1])
+    at = len(out)
+    a.save(*[T('investor', number=f'{n:036d}', name='Made Up Long') for n in range(300)])
+    s, r = a.get('investor', which=None, person='p' * 5000)
+    long_ = [LINE.fullmatch(x) for x in out[at:]]
+    check('300 digests and a very long person: every line is short, and all are told', s == 200 and all(long_) and all(len(m[0]) <= 3500 for m in long_) and
+          sum(int(m[4]) for m in long_) == len(r['things']) >= 300 and all(m[1].startswith('sha256') for m in long_), [len(x) for x in out[at:]])
+    for odd in ('-', 'sha256:ab'):
+        at = len(out)
+        a.save(T('device', id=odd, name='x'))
+        a.get('device', which={'id': odd})
+        check(f'a key {odd!r} is not taken for something else', re.search(r' id=sha256:[0-9a-f]{32} ', out[at]) is not None, out[at:])
+    at = len(out)
+    a.get('investor', who='sensors', which={'number': 'A Name\nsecurity who=forged'})
+    check('what a refused caller typed is a digest', len(out) == at + 1 and LINE.fullmatch(out[at]) and ' id=sha256:' in out[at] and 'forged' not in out[at], out[at:])
+    touch, races = k.b.touch, [1]
+
+    @contextlib.contextmanager
+    def raced(*a_, **k_):
+        with touch(*a_, **k_) as tx:
+            yield tx
+        if races:
+            races.pop()
+            raise Raced()
+    from khajana.bottom import Raced
+    at, k.b.touch = len(out), raced
+    k._look(k.programs['office'], {'device'}, None, None, k.b.touch, k.b.look, lambda tx: ({'things': []}, []),
+            lambda which: [k._line(k.programs['office'], 'asha', 'device', True, which, {}, None)])
+    del k.b.touch
+    check('a look that is begun again is one line', len(out) == at + 1 and not races, out[at:])
+
+    def full(_):
+        raise OSError(28, 'No space left on device')
+    tell, k.tell = k.tell, full
+    a.save(T('investor', number='7', name='Made Up Seven'))
+    s, r = a.get('investor')
+    check('without its line nothing is handed out', s == 503 and 'things' not in r, (s, r))
+    s, r = a.save(T('investor', number='7', name='Other'))
+    check('… nor by a refused save', s == 409 and 'Seven' not in json.dumps(r), (s, r))
+    k.tell = tell
+
+
 def behind():
     """A save made when the database is back goes behind the ones that wait. No worker here delivers them by itself."""
     from khajana.bottom import Away
@@ -583,7 +657,7 @@ def asking(c, prog, a):
         check('… and they are answered', all(w.result()[0] == 200 for w in waiting), [w.result() for w in waiting][:2])
     # ── the log, and a database that was logged ──
     prog.kill()
-    prog.env['KHAJANA_LOG'] = 'on'
+    prog.env |= {'KHAJANA_LOG': 'on', 'KHAJANA_LOG_KEYS': 'device'}
     a = prog.start()
     start = now()
     ask = lambda sql, who='office', person=None, **m: a.ask('POST', '/v1/ask', {'sql': sql, **m}, who, person)      # noqa: E731
@@ -596,6 +670,7 @@ def asking(c, prog, a):
     s, l = a.ask('POST', '/v1/looked', {'from': iso(start), 'to': iso(now()), 'kind': 'investor'}, 'auditor')
     check('… and one the database refuses, whose words may hold a value', [x['person'] for x in l['looks']] == ['eve', 'kim'], l)
     check('… without its texts, numbers and values', not any(w in json.dumps(r) for w in ('Secret', '4711', 'Other')) and 'd . name' in r['looks'][0]['asked']['sql'], r)
+    lines_of(a, open(f'{prog.tmp}/khajana.log').read().splitlines(), iso(start))
     c.sql("CREATE FUNCTION no() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'no' USING ERRCODE = '53100'; END $$; "
           'CREATE TRIGGER no BEFORE INSERT ON khajana_looked FOR EACH ROW EXECUTE FUNCTION no()')
     check('what cannot be logged is not handed out', ask('select name from device')[0] == 503 and a.get('device', if_away=3600)[0] == 503, ask('select name from device'))
@@ -1171,12 +1246,16 @@ def on_stand_in():
     from khajana.service import Khajana, programs
     from stand_in import StandIn
     p = port()
-    srv = uvicorn.Server(uvicorn.Config(application(Khajana(StandIn(), programs(json.dumps(PROGRAMS)), log_looks=True)), '127.0.0.1', p, log_level='critical'))
+    out = []
+    k = Khajana(StandIn(), programs(json.dumps(PROGRAMS)), log_looks=True, log_keys=frozenset({'device'}), tell=out.append)
+    srv = uvicorn.Server(uvicorn.Config(application(k), '127.0.0.1', p, log_level='critical'))
     threading.Thread(target=srv.run, daemon=True).start()
     a = up(Api(p))
     meaning(a)
     each(a)
     looks(a)
+    lines_of(a, out)
+    hard_lines(a, k, out)
     srv.should_exit = True
     behind()
 
@@ -1198,6 +1277,7 @@ def on_postgres(what, failures=0, **env):
         check('prepare on a store in use', rc == 0, out)
         prog.kill(signal.SIGTERM)
         log = open(f'{tmp}/khajana.log').read()
+        check('looks that are not logged have no line', 'KHAJANA_LOG' in prog.env or 'security who=' not in log)
         check('only failures made on purpose are in the log', log.count(' failed\n') + log.count('cannot be kept') == failures, log[-3000:])
     finally:
         if prog and getattr(prog, 'p', None) and prog.p.poll() is None:
@@ -1212,6 +1292,7 @@ def _meaning(c, prog, a):
     meaning(a)
     each(a)
     looks(a)
+    lines_of(a, open(f'{prog.tmp}/khajana.log').read().splitlines())
     fence(c)
     clearing(c, prog, a)
 
@@ -1417,7 +1498,7 @@ def takes(revision):
                        if x.startswith('add_column')))
 
 
-PARTS = {'paper': on_paper, 'server': lambda: on_postgres(_server), 'stand-in': on_stand_in, 'meaning': lambda: on_postgres(_meaning, KHAJANA_LOG='on'), 'outage': lambda: on_postgres(_outage),
+PARTS = {'paper': on_paper, 'server': lambda: on_postgres(_server), 'stand-in': on_stand_in, 'meaning': lambda: on_postgres(_meaning, KHAJANA_LOG='on', KHAJANA_LOG_KEYS='device'), 'outage': lambda: on_postgres(_outage),
          'hard': lambda: on_postgres(_hard, 2), 'asking': lambda: on_postgres(_asking), 'large': lambda: on_postgres(_large), 'helper': lambda: on_postgres(_helper),
          'two': lambda: on_postgres(_two), 'workers': lambda: on_postgres(_workers)}
 

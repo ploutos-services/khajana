@@ -1,5 +1,9 @@
 # Changelog
 
+## Not yet released
+
+- With `KHAJANA_LOG=on` each look is also a line of the output, so a log kept elsewhere has it too. `KHAJANA_LOG_KEYS` names the kinds whose keys are written as they are.
+
 ## 0.3.0
 
 - Workers: any number of the same khajana before one database, any of which may fail. A held save that clashed is in the database, so every worker tells it.

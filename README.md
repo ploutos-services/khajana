@@ -121,6 +121,13 @@ its kinds and its words, without its texts and numbers. What cannot be logged is
 
     POST /v1/looked   {"from": "2026-12-01T00:00:00Z", "to": "2026-12-31T00:00:00Z", "kind": "patient"}
 
+Each look is also a line of khajana's output, for a log that the administrator of the database cannot change. If it cannot be written, nothing is handed out:
+
+    security who=asha act=open tenant=- kind=investor id=sha256:… whose=? rows=1 answer=given program=office request=…
+
+A key may be a name, so the line holds a digest of it. It hides the name from a reader, not from one who tries names against it. `KHAJANA_LOG_KEYS=investor,account` names the kinds whose
+keys say nothing about anyone; those are written as they are. A question in SQL has `id=-` and the number of rows.
+
 The log names a thing by what identifies it, so a kind that is logged is best identified by a number, never by a name.
 
 ## The helper, for Python
