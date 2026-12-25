@@ -57,10 +57,13 @@ class Stale(Exception):
 
 class Program:
     def __init__(self, name: str, said: dict):
-        _object(said, f'program {name}', {'key_sha256', 'save', 'get', 'describe', 'looked'})
+        _object(said, f'program {name}', {'key_sha256', 'save', 'get', 'describe', 'looked', 'ask'})
         self.name, self.key = name, said['key_sha256']
         self.save, self.get, self.describe = (set(said.get(k, [])) for k in ('save', 'get', 'describe'))
         self.looked = said.get('looked', False)
+        self.ask = said.get('ask', True)                    # false: it gets, and asks nothing in SQL, whose look names no thing
+        if not isinstance(self.ask, bool):
+            raise SystemExit(f'KHAJANA_PROGRAMS: {name}: ask is true or false')
 
 
 def programs(text: str) -> dict[str, Program]:
@@ -495,6 +498,13 @@ class Khajana:
 
         def lines(which, of=names, given=True):
             return [self._line(p, person, n, given, [], {'sql': q.plain, **({'at': time_of(at)} if at else {})}, request) for n in sorted(of)]
+
+        if not p.ask:
+            if self.log and (said := lines([], q.names & set(kinds), False)):
+                with self.b.touch(p.name) as tx:
+                    self._write(tx, said)
+                self._tell(said)
+            raise Refused(f'{p.name} does not ask in SQL')
 
         def answer(tx):
             rows, more = tx.ask(named, q, at, limit)

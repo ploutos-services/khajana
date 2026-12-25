@@ -4,4 +4,4 @@ psycopg2-binary==2.9.12
 simplejson==3.20.2
 starlette==1.10.0
 uvicorn==0.51.0
-ghera @ https://github.com/ploutos-services/ghera/archive/68b2923cb0f743a55c1819282fc1e7139a75439b.tar.gz
+ghera @ https://github.com/ploutos-services/ghera/archive/b57ab892045f653b0bec8985fc703f585e619954.tar.gz

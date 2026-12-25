@@ -3,6 +3,7 @@
 ## Not yet released
 
 - With `KHAJANA_LOG=on` each look is also a line of the output, so a log kept elsewhere has it too. `KHAJANA_LOG_KEYS` names the kinds whose keys are written as they are.
+- A program with `"ask": false` may not ask in SQL. Left out, it may, as before.
 
 ## 0.3.0
 

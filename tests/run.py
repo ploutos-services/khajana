@@ -45,12 +45,13 @@ def port():
         return s.getsockname()[1]
 
 
-KEYS = {n: secrets.token_hex(24) for n in ('office', 'sensors', 'auditor', 'visitor', 'blind', 'check')}
+KEYS = {n: secrets.token_hex(24) for n in ('office', 'sensors', 'auditor', 'visitor', 'blind', 'check', 'reader')}
 PROGRAMS = {'programs': {
     'office': {'save': ['investor', 'device', 'part', 'note'], 'get': ['investor', 'device', 'part', 'note', 'reading'],
                'describe': ['investor', 'device', 'part', 'note']},
     'sensors': {'save': ['reading', 'device'], 'get': ['reading', 'device'], 'describe': ['reading']},
     'auditor': {'looked': True}, 'visitor': {'save': ['device'], 'get': ['part']},
+    'reader': {'get': ['device', 'part'], 'ask': False},
     'check': {k: ['khajana_check'] for k in ('save', 'get', 'describe')},
     'blind': {'save': ['secret', 'reading'], 'describe': ['secret', 'wide']}}}
 for n, k in KEYS.items():
@@ -670,6 +671,18 @@ def asking(c, prog, a):
     s, l = a.ask('POST', '/v1/looked', {'from': iso(start), 'to': iso(now()), 'kind': 'investor'}, 'auditor')
     check('… and one the database refuses, whose words may hold a value', [x['person'] for x in l['looks']] == ['eve', 'kim'], l)
     check('… without its texts, numbers and values', not any(w in json.dumps(r) for w in ('Secret', '4711', 'Other')) and 'd . name' in r['looks'][0]['asked']['sql'], r)
+    lines_of(a, open(f'{prog.tmp}/khajana.log').read().splitlines(), iso(start))
+    # ── a program that may not ask in SQL ──
+    since = now()
+    s, r = ask('select name from device', 'reader', 'uma')
+    check('a program with ask false asks nothing in SQL', s == 403 and 'rows' not in r, (s, r))
+    s, r = ask('select 1 as n', 'reader', 'uma')
+    check('… not even a question that names no kind', s == 403, (s, r))
+    s, r = a.get('device', who='reader', person='uma', which={'id': 'a'})
+    check('… and gets as before', s == 200 and len(r['things']) == 1, (s, r))
+    looks = a.ask('POST', '/v1/looked', {'from': iso(since), 'to': iso(now())}, 'auditor')[1]['looks']
+    check('… its refusal is a look, and what it got names the thing', [(x['program'], x['kind'], x['given'], len(x['which'])) for x in looks] ==
+          [('reader', 'device', False, 0), ('reader', 'device', True, 1)], looks)
     lines_of(a, open(f'{prog.tmp}/khajana.log').read().splitlines(), iso(start))
     c.sql("CREATE FUNCTION no() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'no' USING ERRCODE = '53100'; END $$; "
           'CREATE TRIGGER no BEFORE INSERT ON khajana_looked FOR EACH ROW EXECUTE FUNCTION no()')
@@ -1483,6 +1496,14 @@ def on_paper():
         check('the manifest names every address, and no other', served == {(x['path'], m) for x in man['identity']['routes'] for m in x['methods']}, served)
     help_ = code[f'{ROOT}/khajana/__main__.py'].split('"""')[1]
     check('the help names every setting', all(k in help_ for k in read), [k for k in read if k not in help_])
+    from khajana.service import programs as read_programs
+    said = lambda v: json.dumps({'programs': {'x': {'key_sha256': 'a' * 64, **v}}})                                # noqa: E731
+    check('a program may ask in SQL unless it is said not to', read_programs(said({}))['x'].ask and not read_programs(said({'ask': False}))['x'].ask)
+    try:
+        read_programs(said({'ask': 'false'}))
+        check('… and a word in place of false is refused', False)
+    except SystemExit:
+        check('… and a word in place of false is refused', True)
     good_one = "op.add_column('x', sa.Column('y', sa.Text))"
     bad_ones = ("op.drop_column('x', 'y')", "op.add_column('x', sa.Column('y', sa.Text, nullable=False))", "op.execute('ALTER TABLE x RENAME y TO z')")
     check('what takes from the version before is told from what adds', not takes(good_one) and all(map(takes, bad_ones)))

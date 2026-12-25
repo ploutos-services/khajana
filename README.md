@@ -162,6 +162,8 @@ Each program that calls has a name and a key, in the file `KHAJANA_PROGRAMS`, wh
 
     {"programs": {"office": {"key_sha256": "…", "save": ["device"], "get": ["device"], "describe": ["device"], "looked": false}}}
 
+A program with `"ask": false` gets things and may not ask in SQL. Use it where each look must name the things it saw: the log of a question in SQL cannot.
+
 After a change to that file, restart khajana.
 
 **Workers.** One khajana may run as several: the same program, the same version, the same settings, in one place or several. Any of them answers any request, and when one
