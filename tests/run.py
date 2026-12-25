@@ -816,7 +816,8 @@ def workers(c, prog, a):
         time.sleep(1)
         stop.set()
         [t.join() for t in ts]
-        check('workers: each killed in turn, no call fails', not failed and min(done) > 3, (failed[:3], done))
+        # 0, 2 and 4 change one thing, and who is first is chance: what they did together is asked, not what each did
+        check('workers: each killed in turn, no call fails', not failed and sum(done[::2]) > 9 and min(done[1::2]) > 3, (failed[:3], done))
         check('… every change counted once', k.one('device', {'id': 'n'})[0]['watts'] == sum(done[::2]), (k.one('device', {'id': 'n'}), done))
         got = {r['sensor']: r['n'] for r in k.ask("select sensor, count(*) as n from reading where sensor like 'w%' group by sensor")['rows']}
         check('… every reading is there once', got == {f'w{i}': done[i] for i in (1, 3, 5)}, (got, done))
